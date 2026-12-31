@@ -5,7 +5,9 @@ import { connectEventStream, requestJson } from './api.js';
 import {
   applyJobEvent,
   applyJobsSnapshot,
+  buildDegradedReportText,
   createJobsState,
+  formatDegradedRangeLine,
   hasUnfinishedJobs,
   renderGpuBanner,
   renderJobsView,
@@ -1568,6 +1570,54 @@ function createStorageController() {
   return { handleStorageState };
 }
 
+function initDegradedModal() {
+  const modal = byId('degraded-modal');
+  const btnClose = byId('btn-degraded-close');
+  const btnCloseFooter = byId('btn-degraded-close-footer');
+  const btnCopy = byId('btn-degraded-copy');
+  const titleEl = byId('degraded-job-title');
+  const listEl = byId('degraded-range-list');
+  let copyText = '';
+
+  function close() {
+    modal.hidden = true;
+  }
+
+  bindModalDismiss(modal, close, [btnClose, btnCloseFooter]);
+
+  btnCopy.addEventListener('click', async () => {
+    if (!copyText) return;
+    try {
+      await navigator.clipboard.writeText(copyText);
+      showToast('已复制降级区间清单', 'ok');
+    } catch {
+      showToast('复制失败，请手动选中文本复制', 'warn');
+    }
+  });
+
+  return {
+    async open(job) {
+      let ranges = [];
+      try {
+        const { data } = await requestJson(`/api/jobs/${encodeURIComponent(job.id)}/subtitles`);
+        ranges = Array.isArray(data.asr_degraded_ranges) ? data.asr_degraded_ranges : [];
+      } catch (err) {
+        showToast(err.message, 'error');
+        return;
+      }
+      titleEl.textContent = `《${job.video_name || job.id}》`;
+      listEl.textContent = '';
+      for (const range of ranges) {
+        const li = document.createElement('li');
+        li.textContent = formatDegradedRangeLine(range);
+        listEl.appendChild(li);
+      }
+      copyText = buildDegradedReportText(job, ranges);
+      modal.hidden = false;
+    },
+  };
+}
+
 async function bootstrapApp() {
   initThemeToggle();
   initLogControls();
@@ -1579,6 +1629,7 @@ async function bootstrapApp() {
     fetchFullJobsSnapshot().catch(() => {});
   });
   const muxModal = initMuxModal();
+  const degradedModal = initDegradedModal();
 
   const settingsCtrl = initSettingsController();
   jobViewHandlers = {
@@ -1587,6 +1638,9 @@ async function bootstrapApp() {
     },
     onOpenMux(job) {
       muxModal.open(job);
+    },
+    onShowDegraded(job) {
+      degradedModal.open(job);
     },
     async onRetranslate(job, mode) {
       try {

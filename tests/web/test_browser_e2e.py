@@ -279,6 +279,12 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                 cues=[{"start": 0.5, "end": 2.5, "speaker": "S01", "text": "おはよう。"}],
                 translations=None if rec["mode"] == "ja_only" else ["早安。"],
                 run_log_path=None,
+                metadata={
+                    "asr_degraded_ranges": [
+                        {"start": 10.0, "end": 40.0, "reason": "loop_detected", "empty": True},
+                        {"start": 60.0, "end": 70.0, "reason": "truncated_at_cap", "empty": False},
+                    ]
+                },
             )
             done_rec = app.state.runtime.store.finish_run(
                 job_id,
@@ -686,6 +692,30 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.getElementById('btn-save-translation').classList.contains('btn-save-dirty')") is False
                     assert "本地" in str(await _eval("document.querySelector('.job-meta-tag').textContent"))
                     assert "耗时 --" in str(await _eval("document.querySelector('.job-detail').textContent"))
+
+                    # Degraded badge: complete task with degraded ranges shows badge -> modal lists ranges -> copy.
+                    await _eval(
+                        "Object.defineProperty(navigator, 'clipboard', "
+                        "{value: {writeText: async (t) => { window.__copiedText = t; }}, configurable: true})"
+                    )
+                    assert await _wait_until("Boolean(document.querySelector('.job-degraded-badge'))") is True
+                    assert "1 段可能缺字幕" in str(await _eval("document.querySelector('.job-degraded-badge').textContent"))
+                    await _eval("document.querySelector('.job-degraded-badge').click()")
+                    assert await _wait_until("!document.getElementById('degraded-modal').hidden") is True
+                    assert await _eval("document.querySelectorAll('#degraded-range-list li').length") == 2
+                    first_line = str(await _eval("document.querySelector('#degraded-range-list li').textContent"))
+                    assert "00:00:10–00:00:40" in first_line and "重复循环" in first_line and "未产出字幕" in first_line
+                    second_line = str(await _eval("document.querySelectorAll('#degraded-range-list li')[1].textContent"))
+                    assert "00:01:00–00:01:10" in second_line and "触顶" in second_line and "保留部分结果" in second_line
+                    await _eval("document.getElementById('btn-degraded-copy').click()")
+                    for _ in range(20):
+                        if await _eval("Boolean(window.__copiedText)"):
+                            break
+                        await asyncio.sleep(0.05)
+                    copied = str(await _eval("window.__copiedText || ''"))
+                    assert "降级区间清单" in copied and "00:00:10–00:00:40" in copied and "触顶" in copied
+                    await _eval("document.getElementById('btn-degraded-close').click()")
+                    assert await _wait_until("document.getElementById('degraded-modal').hidden") is True
 
                     # Verify completed card `···` archive menu: quick re-export bilingual, save-as modal, and retranslate.
                     await _eval("document.querySelector('.job-more-btn').click()")

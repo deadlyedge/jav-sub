@@ -13,6 +13,10 @@ const {
   sortJobsForDisplay,
   computeJobsSummary,
   hasUnfinishedJobs,
+  computeDegradedBadge,
+  formatRangeHms,
+  formatDegradedRangeLine,
+  buildDegradedReportText,
 } = await import('../../../src/web/static/js/jobs.js');
 
 const state = createJobsState();
@@ -111,4 +115,51 @@ applyJobEvent(state, { epoch: 200, revision: 11, job: { id: 'p2', status: 'pause
 assert.equal(state.pausing, true);
 applyJobEvent(state, { epoch: 200, revision: 12, job: { id: 'r1', status: 'paused', revision: 12 } });
 assert.equal(state.pausing, false);
+// --- Degraded badge, range formatting, and report text (issue #6) ---
+assert.equal(
+  computeDegradedBadge({ status: 'running', archive_available: false, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(
+  computeDegradedBadge({ status: 'done', archive_available: false, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(
+  computeDegradedBadge({ status: 'failed', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  null
+);
+assert.equal(computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 0, asr_degraded_empty_count: 0 }), null);
+assert.equal(computeDegradedBadge({ status: 'done', archive_available: true }), null);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 1 }),
+  { tone: 'warn', text: '1 段可能缺字幕' }
+);
+assert.deepEqual(
+  computeDegradedBadge({ status: 'done', archive_available: true, asr_degraded_count: 2, asr_degraded_empty_count: 0 }),
+  { tone: 'info', text: '2 段结果可能不完整' }
+);
+
+assert.equal(formatRangeHms(0), '00:00:00');
+assert.equal(formatRangeHms(65.4), '00:01:05');
+assert.equal(formatRangeHms(3661), '01:01:01');
+assert.equal(formatRangeHms(null), '--:--:--');
+assert.equal(
+  formatDegradedRangeLine({ start: 10, end: 40, reason: 'loop_detected', empty: true }),
+  '00:00:10–00:00:40 · 重复循环 · 未产出字幕'
+);
+assert.equal(
+  formatDegradedRangeLine({ start: 60, end: 70, reason: 'truncated_at_cap', empty: false }),
+  '00:01:00–00:01:10 · 触顶 · 保留部分结果'
+);
+assert.equal(
+  buildDegradedReportText(
+    { id: 'j1', video_name: 'sample.mp4' },
+    [
+      { start: 10, end: 40, reason: 'loop_detected', empty: true },
+      { start: 60, end: 70, reason: 'truncated_at_cap', empty: false },
+    ]
+  ),
+  '《sample.mp4》降级区间清单（2 段）：\n00:00:10–00:00:40 · 重复循环 · 未产出字幕\n00:01:00–00:01:10 · 触顶 · 保留部分结果'
+);
+
 console.log('ok - jobs_state.mjs reducer verified');

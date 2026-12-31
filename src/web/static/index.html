@@ -671,6 +671,31 @@
     </div>
   </div>
 
+  <!-- macOS Sheet-Style Degraded ASR Ranges Modal -->
+  <div class="modal-backdrop" id="degraded-modal" hidden>
+    <div class="modal-dialog modal-dialog-wide" role="dialog" aria-modal="true" aria-labelledby="degraded-modal-title">
+      <div class="modal-header">
+        <span class="modal-title" id="degraded-modal-title">降级区间</span>
+        <button class="icon-btn modal-close-btn" id="btn-degraded-close" type="button" aria-label="关闭">
+          <svg class="icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body degraded-modal-body">
+        <div class="reexport-job-title" id="degraded-job-title"></div>
+        <div class="hint-text">以下时间段未能正常识别出字幕（重复循环或触顶）；可播放核对画面或人工补字幕。</div>
+        <ul class="degraded-range-list" id="degraded-range-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost btn-sm" id="btn-degraded-close-footer" type="button">关闭</button>
+        <span class="flex-spacer"></span>
+        <button class="btn btn-primary btn-sm" id="btn-degraded-copy" type="button">复制清单</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toast-root" aria-live="polite"></div>
 
   <script type="module" src="js/main.js"></script>
