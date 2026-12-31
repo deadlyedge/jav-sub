@@ -76,6 +76,52 @@ export function formatLocalModelCandidate(cand) {
   return `${label} · ${parts.join(' · ')}`;
 }
 
+export function formatLocalModelDownload(download) {
+  const d = download || {};
+  const active = Boolean(d.active);
+  const error = String(d.error || '').trim();
+  const message = String(d.message || '').trim();
+  const percent = Math.max(0, Math.min(100, Math.round(Number(d.percent) || 0)));
+  let text = '';
+  if (active) {
+    text = percent > 0 ? `正在下载本地翻译模型… ${percent}%` : '正在准备本地翻译模型下载…';
+  } else if (error) {
+    text = `本地翻译模型下载失败：${error}`;
+  } else if (message) {
+    text = message;
+  }
+  return { text, active, canCancel: active, canRetry: !active && Boolean(error) };
+}
+
+let localModelPollTimer = null;
+
+function scheduleLocalModelPoll(active) {
+  if (localModelPollTimer) {
+    window.clearTimeout(localModelPollTimer);
+    localModelPollTimer = null;
+  }
+  if (active && typeof window !== 'undefined') {
+    localModelPollTimer = window.setTimeout(() => {
+      localModelPollTimer = null;
+      void refreshLocalModels();
+    }, 700);
+  }
+}
+
+function renderLocalModelDownload(download) {
+  const box = byId('local-model-download');
+  const textEl = byId('local-model-download-text');
+  const btnCancel = byId('btn-local-model-cancel');
+  const btnRetry = byId('btn-local-model-retry');
+  if (!box || !textEl) return;
+  const info = formatLocalModelDownload(download);
+  box.hidden = !info.text;
+  textEl.textContent = info.text;
+  if (btnCancel) btnCancel.hidden = !info.canCancel;
+  if (btnRetry) btnRetry.hidden = !info.canRetry;
+  scheduleLocalModelPoll(info.active);
+}
+
 const localModelState = { defaults: null, candidates: [], selected: null };
 
 export function buildLocalModelPayload(candidate, defaults = {}) {
@@ -127,6 +173,7 @@ export async function refreshLocalModels() {
       listEl.appendChild(li);
     }
     if (saveBtn) saveBtn.disabled = true;
+    renderLocalModelDownload(data && data.download);
   } catch {
     // Status hint only; ignore transient failures
   }
@@ -353,6 +400,8 @@ export function initSettingsController() {
   const degradedModeSel = byId('asr-degraded-mode');
   const btnLocalModelSave = byId('btn-local-model-save');
   const btnLocalModelDefault = byId('btn-local-model-default');
+  const btnLocalModelCancel = byId('btn-local-model-cancel');
+  const btnLocalModelRetry = byId('btn-local-model-retry');
 
   const cnMirrorEnabled = byId('cn-mirror-enabled');
   const proxyEnabled = byId('proxy-enabled');
@@ -774,6 +823,36 @@ export function initSettingsController() {
         showToast(err.message, 'error');
       } finally {
         btnLocalModelDefault.disabled = false;
+      }
+    });
+  }
+
+  if (btnLocalModelCancel) {
+    btnLocalModelCancel.addEventListener('click', async () => {
+      btnLocalModelCancel.disabled = true;
+      try {
+        await requestJson('/api/local-models/download/cancel', { method: 'POST' });
+        showToast('已取消本地翻译模型下载', 'info');
+        await refreshLocalModels();
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btnLocalModelCancel.disabled = false;
+      }
+    });
+  }
+
+  if (btnLocalModelRetry) {
+    btnLocalModelRetry.addEventListener('click', async () => {
+      btnLocalModelRetry.disabled = true;
+      try {
+        const { data } = await requestJson('/api/local-models/download', { method: 'POST' });
+        if (data && data.started) showToast('已重新开始下载本地翻译模型', 'info');
+        await refreshLocalModels();
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btnLocalModelRetry.disabled = false;
       }
     });
   }

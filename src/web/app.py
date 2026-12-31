@@ -466,6 +466,11 @@ def create_app(
                     )
             except Exception:
                 result["local_model_warning"] = ""
+        if model_changed and new_snap.translation_backend == "llamacpp":
+            try:
+                await asyncio.to_thread(r.start_local_model_download)
+            except Exception:
+                result["local_model_download_error"] = "本地翻译模型预下载启动失败"
         return result
 
     @app.post("/api/proxy/test")
@@ -538,6 +543,15 @@ def create_app(
     @app.get("/api/local-models")
     async def get_local_models() -> dict[str, Any]:
         return await asyncio.to_thread(rt().local_models)
+
+    @app.post("/api/local-models/download")
+    async def start_local_model_download() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().start_local_model_download)
+
+    @app.post("/api/local-models/download/cancel")
+    async def cancel_local_model_download() -> dict[str, Any]:
+        state = await asyncio.to_thread(rt().cancel_local_model_download)
+        return {"ok": True, "download": state}
 
     # --- Jobs & GPU Routes ---------------------------------------------------
 

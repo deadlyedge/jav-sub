@@ -13,6 +13,8 @@ assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
 assert.ok(source.includes('CN_MIRROR_ENABLED'), 'missing CN_MIRROR_ENABLED setting binding');
 assert.ok(source.includes('/api/local-models'), 'missing local models endpoint wiring');
 assert.ok(source.includes('LOCAL_TRANSLATION_GGUF_PATH'), 'missing local model path payload key');
+assert.ok(source.includes('/api/local-models/download/cancel'), 'missing local model download cancel endpoint');
+assert.ok(source.includes('/api/local-models/download'), 'missing local model download endpoint');
 assert.ok(source.includes('asr-degraded-mode'), 'missing ASR degraded mode select wiring');
 assert.ok(source.includes('ASR_DEGRADED_MODE'), 'missing ASR_DEGRADED_MODE payload key');
 assert.ok(!source.includes('ASR_DEGRADED_WARN_SECONDS'), 'threshold knobs must stay out of the UI payload');
@@ -107,6 +109,37 @@ assert.ok(
   assert.equal(
     mod.formatLocalModelCurrent({ label: 'Hy-MT3-7B Q8_0', installed: false, size_bytes: 8725748608 }),
     '当前本地翻译模型：Hy-MT3-7B Q8_0（未安装 · 8.13 GB）'
+  );
+
+  assert.deepEqual(mod.formatLocalModelDownload(null), {
+    text: '',
+    active: false,
+    canCancel: false,
+    canRetry: false,
+  });
+  assert.deepEqual(mod.formatLocalModelDownload({ active: true, percent: 45.2, message: '', error: '' }), {
+    text: '正在下载本地翻译模型… 45%',
+    active: true,
+    canCancel: true,
+    canRetry: false,
+  });
+  assert.deepEqual(
+    mod.formatLocalModelDownload({ active: false, percent: 0, message: '', error: '模型文件下载不完整' }),
+    {
+      text: '本地翻译模型下载失败：模型文件下载不完整',
+      active: false,
+      canCancel: false,
+      canRetry: true,
+    }
+  );
+  assert.deepEqual(
+    mod.formatLocalModelDownload({ active: false, percent: 100, message: '本地翻译模型下载完成', error: '' }),
+    {
+      text: '本地翻译模型下载完成',
+      active: false,
+      canCancel: false,
+      canRetry: false,
+    }
   );
 
   assert.equal(mod.buildLocalModelPayload(null), null);

@@ -1952,6 +1952,7 @@ def test_local_model_switch_settings_validation_disk_guard_and_idle_unload(
         index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
     )
     monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+    monkeypatch.setattr("web.runtime.resolve_gguf_files", lambda *_a, **_kw: [])
 
     app = create_app(paths=ws, start_background_probes=False, start_worker=False)
     rt = app.state.runtime
@@ -2041,3 +2042,281 @@ def test_local_model_switch_settings_validation_disk_guard_and_idle_unload(
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+async def _wait_for_download(client: Any, predicate: Any, timeout: float = 5.0) -> dict[str, Any]:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while True:
+        data = (await client.get("/api/local-models")).json()
+        if predicate(data["download"]):
+            return data
+        if _time.monotonic() >= deadline:
+            raise AssertionError(f"download state did not converge: {data.get('download')}")
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.e2e
+def test_local_model_switch_starts_background_predownload_with_progress(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    from core.hub import repo_dir_slug
+
+    ws = WorkspacePaths(tmp_path / "predl_ws")
+    ws.ensure_runtime_dirs()
+    gpu = GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: type("U", (), {"total": 10**12, "used": 0, "free": 10**11})()
+    )
+
+    calls: list[tuple[str, tuple[str, ...]]] = []
+    target_repo = "tencent/Hy-MT3-7B-GGUF"
+    target_file = "Hy-MT3-7B-Q8_0.gguf"
+
+    def _fake_resolve(
+        paths, snapshot, repo, filenames, explicit_paths=(), *, file_labels=(), cancel_event=None, on_status=None
+    ):
+        calls.append((repo, tuple(filenames)))
+        if on_status is not None:
+            on_status("正在下载本地翻译模型 10%")
+            on_status("正在下载本地翻译模型 55%")
+        dest_dir = paths.models_dir / repo_dir_slug(repo)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / filenames[0]
+        dest.write_bytes(b"Q" * 128)
+        return [dest]
+
+    monkeypatch.setattr("web.runtime.resolve_gguf_files", _fake_resolve)
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": target_file})
+            assert r.status_code == 200
+
+            data = await _wait_for_download(
+                client, lambda d: (not d["active"]) and str(d["message"]).endswith("下载完成")
+            )
+            assert data["download"]["percent"] == 100.0
+            assert calls and calls[0][0] == target_repo and calls[0][1] == (target_file,)
+            q8 = next(c for c in data["candidates"] if c["filename"] == target_file)
+            assert q8["installed"] is True
+
+            logs = [item["message"] for item in rt.event_bus.recent_logs()]
+            assert any("55%" in str(m) for m in logs)
+            assert any("本地翻译模型下载完成" in str(m) for m in logs)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_local_model_predownload_can_be_cancelled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    from core import hub as hub_mod
+    from core.errors import JobCancelledError
+    from core.gpu import GpuDeviceInfo
+
+    ws = WorkspacePaths(tmp_path / "predl_cancel_ws")
+    ws.ensure_runtime_dirs()
+    gpu = GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: type("U", (), {"total": 10**12, "used": 0, "free": 10**11})()
+    )
+
+    def _fake_resolve(
+        paths, snapshot, repo, filenames, explicit_paths=(), *, file_labels=(), cancel_event=None, on_status=None
+    ):
+        if on_status is not None:
+            on_status("正在下载本地翻译模型 5%")
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        raise JobCancelledError("模型下载已取消")
+
+    monkeypatch.setattr("web.runtime.resolve_gguf_files", _fake_resolve)
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            target_file = "Hy-MT3-7B-Q8_0.gguf"
+            r = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": target_file})
+            assert r.status_code == 200
+            await _wait_for_download(client, lambda d: d["active"] is True)
+
+            r_cancel = await client.post("/api/local-models/download/cancel")
+            assert r_cancel.status_code == 200 and r_cancel.json()["ok"] is True
+
+            data = await _wait_for_download(client, lambda d: d["active"] is False)
+            assert "取消" in str(data["download"]["message"])
+            # Configuration is retained after cancelling.
+            assert rt.settings.current().raw("LOCAL_TRANSLATION_MODEL_FILE") == target_file
+            logs = [item["message"] for item in rt.event_bus.recent_logs()]
+            assert any("取消" in str(m) for m in logs)
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_switching_target_cancels_previous_predownload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    from core import hub as hub_mod
+    from core.errors import JobCancelledError
+    from core.gpu import GpuDeviceInfo
+    from core.hub import repo_dir_slug
+
+    ws = WorkspacePaths(tmp_path / "predl_switch_ws")
+    ws.ensure_runtime_dirs()
+    gpu = GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: type("U", (), {"total": 10**12, "used": 0, "free": 10**11})()
+    )
+
+    calls: list[str] = []
+
+    def _fake_resolve(
+        paths, snapshot, repo, filenames, explicit_paths=(), *, file_labels=(), cancel_event=None, on_status=None
+    ):
+        name = filenames[0]
+        calls.append(name)
+        if name == "Hy-MT3-7B-Q8_0.gguf":
+            if on_status is not None:
+                on_status("正在下载本地翻译模型 30%")
+            if cancel_event is not None:
+                cancel_event.wait(timeout=5.0)
+            raise JobCancelledError("模型下载已取消")
+        dest_dir = paths.models_dir / repo_dir_slug(repo)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / name
+        dest.write_bytes(b"Q" * 64)
+        return [dest]
+
+    monkeypatch.setattr("web.runtime.resolve_gguf_files", _fake_resolve)
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r1 = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"})
+            assert r1.status_code == 200
+            await _wait_for_download(client, lambda d: d["active"] is True)
+
+            r2 = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q4_K_M.gguf"})
+            assert r2.status_code == 200
+            data = await _wait_for_download(
+                client, lambda d: (not d["active"]) and str(d["message"]).endswith("下载完成")
+            )
+            assert calls == ["Hy-MT3-7B-Q8_0.gguf", "Hy-MT3-7B-Q4_K_M.gguf"]
+            assert rt.settings.current().raw("LOCAL_TRANSLATION_MODEL_FILE") == "Hy-MT3-7B-Q4_K_M.gguf"
+            q4 = next(c for c in data["candidates"] if c["filename"] == "Hy-MT3-7B-Q4_K_M.gguf")
+            assert q4["installed"] is True
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_local_model_predownload_failure_keeps_config_and_can_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    from core import hub as hub_mod
+    from core.errors import AppError
+    from core.gpu import GpuDeviceInfo
+    from core.hub import repo_dir_slug
+
+    ws = WorkspacePaths(tmp_path / "predl_retry_ws")
+    ws.ensure_runtime_dirs()
+    gpu = GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+    monkeypatch.setattr(
+        shutil, "disk_usage", lambda _p: type("U", (), {"total": 10**12, "used": 0, "free": 10**11})()
+    )
+
+    attempts = {"n": 0}
+
+    def _fake_resolve(
+        paths, snapshot, repo, filenames, explicit_paths=(), *, file_labels=(), cancel_event=None, on_status=None
+    ):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            if on_status is not None:
+                on_status("正在下载本地翻译模型 20%")
+            raise AppError("MODEL_DOWNLOAD_INCOMPLETE", "模型文件下载不完整")
+        dest_dir = paths.models_dir / repo_dir_slug(repo)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / filenames[0]
+        dest.write_bytes(b"Q" * 128)
+        return [dest]
+
+    monkeypatch.setattr("web.runtime.resolve_gguf_files", _fake_resolve)
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            target_file = "Hy-MT3-7B-Q8_0.gguf"
+            r = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": target_file})
+            assert r.status_code == 200
+
+            data = await _wait_for_download(client, lambda d: (not d["active"]) and bool(d["error"]))
+            assert "不完整" in str(data["download"]["error"])
+            # Config stays on the failed target so the next task (or retry) tries again.
+            assert rt.settings.current().raw("LOCAL_TRANSLATION_MODEL_FILE") == target_file
+            logs = [item["message"] for item in rt.event_bus.recent_logs()]
+            assert any("失败" in str(m) for m in logs)
+
+            r_retry = await client.post("/api/local-models/download")
+            assert r_retry.status_code == 200 and r_retry.json()["started"] is True
+            data2 = await _wait_for_download(
+                client, lambda d: (not d["active"]) and str(d["message"]).endswith("下载完成")
+            )
+            assert data2["download"]["error"] == ""
+            assert attempts["n"] == 2
+            q8 = next(c for c in data2["candidates"] if c["filename"] == target_file)
+            assert q8["installed"] is True
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()
+

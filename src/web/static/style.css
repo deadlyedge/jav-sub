@@ -1354,6 +1354,16 @@ textarea {
   margin-top: 8px;
 }
 
+.local-model-download {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
 .status-pill {
   padding: 2.5px 9px;
   border-radius: 999px;

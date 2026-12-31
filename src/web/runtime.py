@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import threading
 import time
@@ -11,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
-from core.errors import AppError, JobCancelledError, OutputConflictError
+from core.errors import AppError, JobCancelledError, OutputConflictError, classify_job_error
 from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
@@ -24,6 +25,7 @@ from core.hub import (
     check_gguf_ready,
     check_llama_runtime_ready,
     find_local_gguf_safe,
+    resolve_gguf_files,
     select_runtime_spec,
     start_llama_runtime_prefetch,
 )
@@ -149,6 +151,17 @@ class WebRuntime:
         self.preserved_job_ids: set[str] | None = None
         self._closed = False
         self._shutdown_done = False
+        self._local_model_download_lock = threading.Lock()
+        self._local_model_download_thread: threading.Thread | None = None
+        self._local_model_download_cancel: threading.Event | None = None
+        self._local_model_download_state: dict[str, Any] = {
+            "active": False,
+            "repo": "",
+            "filename": "",
+            "percent": 0.0,
+            "message": "",
+            "error": "",
+        }
 
         self.updater = UpdateManager(
             self.paths,
@@ -270,6 +283,13 @@ class WebRuntime:
         self.updater.start_background_check_if_enabled()
 
     def shutdown(self) -> None:
+        with self._local_model_download_lock:
+            cancel = self._local_model_download_cancel
+            thread = self._local_model_download_thread
+        if cancel is not None:
+            cancel.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
         with self._queue_cv:
             if self._shutdown_done:
                 return
@@ -1388,7 +1408,147 @@ class WebRuntime:
         snap = self.settings.current()
         _spec, gpus = select_runtime_spec(snap, self.paths, probe_hardware=True)
         gpu = gpus[0] if gpus else None
-        return collect_local_models(self.paths, snap, gpu=gpu)
+        payload = collect_local_models(self.paths, snap, gpu=gpu)
+        payload["download"] = self.local_model_download_state()
+        return payload
+
+    def local_model_download_state(self) -> dict[str, Any]:
+        with self._local_model_download_lock:
+            return dict(self._local_model_download_state)
+
+    def start_local_model_download(self) -> dict[str, Any]:
+        snap = self.settings.current()
+        repo = str(snap.get("LOCAL_TRANSLATION_MODEL_REPO", DEFAULT_LOCAL_MODEL_REPO))
+        filename = str(snap.get("LOCAL_TRANSLATION_MODEL_FILE", DEFAULT_LOCAL_MODEL_FILE))
+        explicit = snap.raw("LOCAL_TRANSLATION_GGUF_PATH").strip()
+        previous: threading.Thread | None = None
+        with self._local_model_download_lock:
+            thread = self._local_model_download_thread
+            if thread is not None and thread.is_alive():
+                state = self._local_model_download_state
+                if state.get("repo") == repo and state.get("filename") == filename:
+                    return {"started": False, "download": dict(state)}
+                # Switching to a different target: cancel the in-flight download and start the new one.
+                cancel_prev = self._local_model_download_cancel
+                if cancel_prev is not None:
+                    cancel_prev.set()
+                previous = thread
+        if previous is not None:
+            previous.join(timeout=5.0)
+        with self._local_model_download_lock:
+            if self._local_model_download_thread is not None and self._local_model_download_thread.is_alive():
+                return {"started": False, "download": dict(self._local_model_download_state)}
+            ready, _ = check_gguf_ready(self.paths, repo, (filename,), (explicit,))
+            if ready:
+                self._local_model_download_state = {
+                    **self._local_model_download_state,
+                    "active": False,
+                    "repo": repo,
+                    "filename": filename,
+                    "percent": 100.0,
+                    "message": "本地翻译模型已就绪",
+                    "error": "",
+                }
+                return {"started": False, "download": dict(self._local_model_download_state)}
+            cancel = threading.Event()
+            self._local_model_download_cancel = cancel
+            self._local_model_download_state = {
+                "active": True,
+                "repo": repo,
+                "filename": filename,
+                "percent": 0.0,
+                "message": "正在准备本地翻译模型下载...",
+                "error": "",
+            }
+            thread = threading.Thread(
+                target=self._run_local_model_download,
+                args=(snap, repo, filename, explicit, cancel),
+                name="local-model-download",
+                daemon=True,
+            )
+            self._local_model_download_thread = thread
+            thread.start()
+            return {"started": True, "download": dict(self._local_model_download_state)}
+
+    def cancel_local_model_download(self) -> dict[str, Any]:
+        with self._local_model_download_lock:
+            cancel = self._local_model_download_cancel
+        if cancel is not None:
+            cancel.set()
+        return self.local_model_download_state()
+
+    def _set_local_model_download_progress(self, message: str) -> None:
+        with self._local_model_download_lock:
+            self._local_model_download_state["message"] = message
+            match = re.search(r"(\d+(?:\.\d+)?)\s*%", message)
+            if match:
+                try:
+                    self._local_model_download_state["percent"] = max(
+                        0.0, min(100.0, float(match.group(1)))
+                    )
+                except ValueError:
+                    pass
+
+    def _finish_local_model_download(
+        self, *, message: str, error: str, completed: bool = False
+    ) -> None:
+        with self._local_model_download_lock:
+            state = dict(self._local_model_download_state)
+            state["active"] = False
+            state["message"] = message
+            state["error"] = error
+            if completed:
+                state["percent"] = 100.0
+            self._local_model_download_state = state
+            self._local_model_download_thread = None
+            self._local_model_download_cancel = None
+
+    def _run_local_model_download(
+        self,
+        snapshot: ConfigSnapshot,
+        repo: str,
+        filename: str,
+        explicit: str,
+        cancel: threading.Event,
+    ) -> None:
+        def _on_status(msg: str) -> None:
+            self._set_local_model_download_progress(msg)
+            self.event_bus.publish(AppEvent(kind="log", message=msg, level="info"))
+
+        try:
+            resolve_gguf_files(
+                self.paths,
+                snapshot,
+                repo,
+                (filename,),
+                (explicit,),
+                file_labels=("本地翻译模型",),
+                cancel_event=cancel,
+                on_status=_on_status,
+            )
+        except JobCancelledError:
+            self._finish_local_model_download(message="本地翻译模型下载已取消", error="")
+            self.event_bus.publish(
+                AppEvent(kind="log", message="已取消本地翻译模型下载。", level="warn")
+            )
+            return
+        except Exception as exc:
+            _code, user_msg = classify_job_error(exc)
+            self._finish_local_model_download(message="", error=user_msg)
+            self.event_bus.publish(
+                AppEvent(
+                    kind="log",
+                    message=f"本地翻译模型下载失败：{user_msg}（可重试，或在下一个任务时自动重试）",
+                    level="warn",
+                )
+            )
+            return
+        self._finish_local_model_download(
+            message="本地翻译模型下载完成", error="", completed=True
+        )
+        self.event_bus.publish(
+            AppEvent(kind="log", message="本地翻译模型下载完成。", level="info")
+        )
 
     def _local_llm_readiness_labels(self, snap: ConfigSnapshot) -> tuple[str, str]:
         explicit = snap.raw("LOCAL_TRANSLATION_GGUF_PATH").strip()
