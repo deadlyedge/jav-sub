@@ -1929,3 +1929,115 @@ def test_local_models_api_shape_readiness_labels_and_candidates(
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_local_model_switch_settings_validation_disk_guard_and_idle_unload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    from llm import translator as translator_mod
+
+    ws = WorkspacePaths(tmp_path / "switch_ws")
+    ws.ensure_runtime_dirs()
+    ext_gguf = tmp_path / "ext-model.gguf"
+    ext_gguf.write_bytes(b"Q" * 2048)
+    bad_file = tmp_path / "not-a-model.bin"
+    bad_file.write_bytes(b"x")
+
+    gpu = GpuDeviceInfo(
+        index=0, name="RTX 4060 Ti", total_mb=8192, free_mb=7800, used_mb=392, backend="cuda", vendor="nvidia"
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    shutdown_calls: list[bool] = []
+
+    def _spy_shutdown() -> bool:
+        shutdown_calls.append(True)
+        return True
+
+    monkeypatch.setattr(rt.runner.llama_server, "shutdown", _spy_shutdown)
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r0 = await client.get("/api/settings")
+            assert r0.json()["local_model_file"] == "Hy-MT3-7B-Q4_K_M.gguf"
+            assert r0.json()["local_model_path"] == ""
+            assert r0.json()["local_model_defaults"] == {
+                "repo": "tencent/Hy-MT3-7B-GGUF",
+                "filename": "Hy-MT3-7B-Q4_K_M.gguf",
+            }
+
+            # Invalid values -> readable 400 without touching the saved config.
+            r_bad_ext = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": "model.bin"})
+            assert r_bad_ext.status_code == 400 and "gguf" in r_bad_ext.json()["detail"].lower()
+            r_bad_repo = await client.post("/api/settings", json={"LOCAL_TRANSLATION_MODEL_REPO": "  "})
+            assert r_bad_repo.status_code == 400 and "仓库" in r_bad_repo.json()["detail"]
+            r_missing = await client.post(
+                "/api/settings", json={"LOCAL_TRANSLATION_GGUF_PATH": str(tmp_path / "missing.gguf")}
+            )
+            assert r_missing.status_code == 400 and "不存在" in r_missing.json()["detail"]
+            r_bad_path = await client.post("/api/settings", json={"LOCAL_TRANSLATION_GGUF_PATH": str(bad_file)})
+            assert r_bad_path.status_code == 400
+
+            # Disk guard: Q8 preset needs ~9.6 GB but only 1 GB is free -> reject and keep old value.
+            before_id = translator_mod._cache_model_identity(ws, "llamacpp", rt.settings.current())
+            monkeypatch.setattr(
+                shutil, "disk_usage", lambda _p: type("U", (), {"total": 1, "used": 0, "free": 1024**3})()
+            )
+            r_disk = await client.post(
+                "/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"}
+            )
+            assert r_disk.status_code == 400 and "磁盘" in r_disk.json()["detail"]
+            assert rt.settings.current().raw("LOCAL_TRANSLATION_MODEL_FILE") == "Hy-MT3-7B-Q4_K_M.gguf"
+
+            # Enough disk: Q8 save succeeds, VRAM warning is returned, idle llama-server is unloaded.
+            monkeypatch.setattr(
+                shutil, "disk_usage", lambda _p: type("U", (), {"total": 10**12, "used": 0, "free": 10**11})()
+            )
+            shutdown_calls.clear()
+            r_q8 = await client.post(
+                "/api/settings", json={"LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf"}
+            )
+            assert r_q8.status_code == 200
+            body = r_q8.json()
+            assert body["local_model_file"] == "Hy-MT3-7B-Q8_0.gguf"
+            assert "显存" in body["local_model_warning"]
+            assert shutdown_calls == [True]
+
+            # Busy llama owner: saving does not unload the running model; path switch clears the warning.
+            monkeypatch.setattr(rt.gpu, "status_snapshot", lambda: {"busy": True, "owner": "llm"})
+            shutdown_calls.clear()
+            r_ext = await client.post("/api/settings", json={"LOCAL_TRANSLATION_GGUF_PATH": str(ext_gguf)})
+            assert r_ext.status_code == 200
+            body_ext = r_ext.json()
+            assert body_ext["local_model_path"] == str(ext_gguf.resolve())
+            assert body_ext["local_model_warning"] == ""
+            assert shutdown_calls == []
+            after_id = translator_mod._cache_model_identity(ws, "llamacpp", rt.settings.current())
+            assert after_id != before_id
+
+            # Restore defaults clears the external path and returns to the default preset.
+            r_def = await client.post(
+                "/api/settings",
+                json={
+                    "LOCAL_TRANSLATION_MODEL_REPO": "tencent/Hy-MT3-7B-GGUF",
+                    "LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q4_K_M.gguf",
+                    "LOCAL_TRANSLATION_GGUF_PATH": "",
+                },
+            )
+            assert r_def.status_code == 200
+            body_def = r_def.json()
+            assert body_def["local_model_file"] == "Hy-MT3-7B-Q4_K_M.gguf"
+            assert body_def["local_model_path"] == ""
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

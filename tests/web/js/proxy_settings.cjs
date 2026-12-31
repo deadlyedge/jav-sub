@@ -12,6 +12,7 @@ assert.ok(source.includes('/api/proxy/test'), 'missing proxy test endpoint');
 assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
 assert.ok(source.includes('CN_MIRROR_ENABLED'), 'missing CN_MIRROR_ENABLED setting binding');
 assert.ok(source.includes('/api/local-models'), 'missing local models endpoint wiring');
+assert.ok(source.includes('LOCAL_TRANSLATION_GGUF_PATH'), 'missing local model path payload key');
 assert.ok(source.includes('asr-degraded-mode'), 'missing ASR degraded mode select wiring');
 assert.ok(source.includes('ASR_DEGRADED_MODE'), 'missing ASR_DEGRADED_MODE payload key');
 assert.ok(!source.includes('ASR_DEGRADED_WARN_SECONDS'), 'threshold knobs must stay out of the UI payload');
@@ -106,6 +107,41 @@ assert.ok(
   assert.equal(
     mod.formatLocalModelCurrent({ label: 'Hy-MT3-7B Q8_0', installed: false, size_bytes: 8725748608 }),
     '当前本地翻译模型：Hy-MT3-7B Q8_0（未安装 · 8.13 GB）'
+  );
+
+  assert.equal(mod.buildLocalModelPayload(null), null);
+  assert.deepEqual(
+    mod.buildLocalModelPayload(
+      { source: 'preset', repo: 'tencent/Hy-MT3-7B-GGUF', filename: 'Hy-MT3-7B-Q8_0.gguf' },
+      { repo: 'tencent/Hy-MT3-7B-GGUF', filename: 'Hy-MT3-7B-Q4_K_M.gguf' }
+    ),
+    {
+      LOCAL_TRANSLATION_MODEL_REPO: 'tencent/Hy-MT3-7B-GGUF',
+      LOCAL_TRANSLATION_MODEL_FILE: 'Hy-MT3-7B-Q8_0.gguf',
+      LOCAL_TRANSLATION_GGUF_PATH: '',
+    }
+  );
+  assert.deepEqual(
+    mod.buildLocalModelPayload(
+      { source: 'external', repo: '', filename: 'ext.gguf', path: 'D:/models/ext.gguf' },
+      { repo: 'r', filename: 'f.gguf' }
+    ),
+    {
+      LOCAL_TRANSLATION_MODEL_REPO: 'r',
+      LOCAL_TRANSLATION_MODEL_FILE: 'ext.gguf',
+      LOCAL_TRANSLATION_GGUF_PATH: 'D:/models/ext.gguf',
+    }
+  );
+  assert.deepEqual(
+    mod.buildLocalModelPayload(
+      { source: 'installed', repo: 'Org/Repo', filename: 'm.gguf', path: 'D:/m.gguf' },
+      { repo: 'r', filename: 'f.gguf' }
+    ),
+    {
+      LOCAL_TRANSLATION_MODEL_REPO: 'Org/Repo',
+      LOCAL_TRANSLATION_MODEL_FILE: 'm.gguf',
+      LOCAL_TRANSLATION_GGUF_PATH: 'D:/m.gguf',
+    }
   );
   console.log('ok - settings.js contract verified');
 })().catch((err) => {

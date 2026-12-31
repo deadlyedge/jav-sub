@@ -17,7 +17,13 @@ from core.errors import AppError, OutputConflictError, redact_url_credentials
 from core.mux import VALID_MUX_MODES
 from core.hub import build_sync_http_client, start_llama_runtime_prefetch
 from core.media import SUBTITLE_EXTENSIONS
-from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
+from core.paths import (
+    WorkspaceInstanceLock,
+    WorkspacePaths,
+    default_paths,
+    format_byte_size,
+    read_app_version,
+)
 from core.settings import (
     SPEC_BY_KEY,
     UI_WRITABLE_KEYS,
@@ -30,6 +36,13 @@ from core.settings import (
     validate_hf_endpoint,
     validate_proxy_host,
     validate_proxy_port,
+)
+from llm.local_models import (
+    DEFAULT_LOCAL_MODEL_FILE,
+    DEFAULT_LOCAL_MODEL_REPO,
+    local_model_required_disk_bytes,
+    models_free_bytes,
+    resolve_model_size_bytes,
 )
 from llm.transport import fetch_available_models
 from web.runtime import WebRuntime
@@ -94,6 +107,9 @@ class SettingsUpdateBody(BaseModel):
     SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
     SUBTITLE_STRIP_PUNCTUATION: bool | None = None
     ASR_DEGRADED_MODE: str | None = None
+    LOCAL_TRANSLATION_MODEL_REPO: str | None = None
+    LOCAL_TRANSLATION_MODEL_FILE: str | None = None
+    LOCAL_TRANSLATION_GGUF_PATH: str | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
@@ -257,6 +273,13 @@ def create_app(
             "filter_vocalisations": snap.filter_vocalisations,
             "strip_punctuation": snap.strip_punctuation,
             "asr_degraded_mode": snap.get("ASR_DEGRADED_MODE", "warn"),
+            "local_model_repo": snap.raw("LOCAL_TRANSLATION_MODEL_REPO"),
+            "local_model_file": snap.raw("LOCAL_TRANSLATION_MODEL_FILE"),
+            "local_model_path": snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),
+            "local_model_defaults": {
+                "repo": DEFAULT_LOCAL_MODEL_REPO,
+                "filename": DEFAULT_LOCAL_MODEL_FILE,
+            },
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
@@ -322,6 +345,54 @@ def create_app(
                     f"不支持的语音识别容错模式：{body.ASR_DEGRADED_MODE}（可选：{' / '.join(allowed_modes)}）",
                 )
             updates["ASR_DEGRADED_MODE"] = degraded_mode
+        local_model_keys = (
+            "LOCAL_TRANSLATION_MODEL_REPO",
+            "LOCAL_TRANSLATION_MODEL_FILE",
+            "LOCAL_TRANSLATION_GGUF_PATH",
+        )
+        local_model_updates: dict[str, str] = {}
+        if body.LOCAL_TRANSLATION_MODEL_REPO is not None:
+            repo_val = body.LOCAL_TRANSLATION_MODEL_REPO.strip()
+            if not repo_val:
+                raise HTTPException(400, "本地模型仓库名不能为空（例如 tencent/Hy-MT3-7B-GGUF）")
+            local_model_updates["LOCAL_TRANSLATION_MODEL_REPO"] = repo_val
+        if body.LOCAL_TRANSLATION_MODEL_FILE is not None:
+            file_val = body.LOCAL_TRANSLATION_MODEL_FILE.strip()
+            if len(file_val) <= 5 or not file_val.lower().endswith(".gguf"):
+                raise HTTPException(400, "本地模型文件名必须以 .gguf 结尾")
+            local_model_updates["LOCAL_TRANSLATION_MODEL_FILE"] = file_val
+        if body.LOCAL_TRANSLATION_GGUF_PATH is not None:
+            path_val = body.LOCAL_TRANSLATION_GGUF_PATH.strip()
+            if path_val:
+                if not path_val.lower().endswith(".gguf"):
+                    raise HTTPException(400, "本地模型路径必须以 .gguf 结尾")
+                cand = Path(path_val).expanduser()
+                if not cand.is_absolute():
+                    cand = (r.paths.root / cand).resolve()
+                if not cand.is_file() or cand.stat().st_size <= 0:
+                    raise HTTPException(400, f"指定的本地模型文件不存在或为空：{cand}")
+                path_val = str(cand)
+            local_model_updates["LOCAL_TRANSLATION_GGUF_PATH"] = path_val
+        if local_model_updates:
+            eff_repo = local_model_updates.get(
+                "LOCAL_TRANSLATION_MODEL_REPO", prev_snap.raw("LOCAL_TRANSLATION_MODEL_REPO")
+            )
+            eff_file = local_model_updates.get(
+                "LOCAL_TRANSLATION_MODEL_FILE", prev_snap.raw("LOCAL_TRANSLATION_MODEL_FILE")
+            )
+            eff_path = local_model_updates.get(
+                "LOCAL_TRANSLATION_GGUF_PATH", prev_snap.raw("LOCAL_TRANSLATION_GGUF_PATH")
+            )
+            target_size = resolve_model_size_bytes(r.paths, eff_repo, eff_file, eff_path)
+            free_bytes = models_free_bytes(r.paths)
+            required = local_model_required_disk_bytes(target_size)
+            if target_size > 0 and free_bytes is not None and free_bytes < required:
+                raise HTTPException(
+                    400,
+                    f"磁盘剩余空间不足：保存本地翻译模型约需 {format_byte_size(required)}，"
+                    f"当前仅剩 {format_byte_size(free_bytes)}，请清理磁盘后重试。",
+                )
+            updates.update(local_model_updates)
         if body.CN_MIRROR_ENABLED is not None:
             updates["CN_MIRROR_ENABLED"] = "1" if body.CN_MIRROR_ENABLED else "0"
 
@@ -363,11 +434,16 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+        model_changed = any(new_snap.raw(key) != prev_snap.raw(key) for key in local_model_keys)
         if prev_snap.translation_backend == "llamacpp" and new_snap.translation_backend != "llamacpp":
             gpu_snap = r.gpu.status_snapshot()
             if not (gpu_snap["busy"] and gpu_snap["owner"] == "llm"):
                 await asyncio.to_thread(r.runner.llama_server.shutdown)
         elif new_snap.translation_backend == "llamacpp":
+            if model_changed:
+                gpu_snap = r.gpu.status_snapshot()
+                if not (gpu_snap["busy"] and gpu_snap["owner"] == "llm"):
+                    await asyncio.to_thread(r.runner.llama_server.shutdown)
             start_llama_runtime_prefetch(r.paths, new_snap, r.event_bus)
 
         await asyncio.to_thread(
@@ -376,7 +452,21 @@ def create_app(
             max_sync_hash_bytes=64 * 1024 * 1024,
             emit=True,
         )
-        return await get_settings()
+        result = await get_settings()
+        result["local_model_warning"] = ""
+        if model_changed and new_snap.translation_backend == "llamacpp":
+            try:
+                models_info = await asyncio.to_thread(r.local_models)
+                current = models_info.get("current") or {}
+                if current.get("fits") is False:
+                    estimate_mb = round(float(current.get("vram_estimate_mb") or 0))
+                    result["local_model_warning"] = (
+                        f"当前可用显存不足以运行所选本地翻译模型（预计需要约 {estimate_mb} MB），"
+                        "保存已生效，但下次启动本地翻译时可能失败。"
+                    )
+            except Exception:
+                result["local_model_warning"] = ""
+        return result
 
     @app.post("/api/proxy/test")
     async def test_proxy(body: ProxyTestBody) -> dict[str, Any]:

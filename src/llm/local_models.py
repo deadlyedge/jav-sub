@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,34 @@ def preset_for(repo: str, filename: str) -> LocalModelPreset | None:
         if preset.repo == repo and preset.filename == filename:
             return preset
     return None
+
+
+def local_model_required_disk_bytes(size_bytes: int) -> int:
+    """Disk headroom required before switching to a model of `size_bytes` (size × 1.1)."""
+    return int(max(0, int(size_bytes)) * 1.1) + 1
+
+
+def models_free_bytes(paths: WorkspacePaths) -> int | None:
+    """Free bytes on the volume that holds the managed models directory (None when unknown)."""
+    probe = paths.models_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(str(probe)).free)
+    except OSError:
+        return None
+
+
+def resolve_model_size_bytes(paths: WorkspacePaths, repo: str, filename: str, explicit_path: str) -> int:
+    """Best-known size for a target model: installed file, else declared preset size, else 0 (unknown)."""
+    found, _ok = find_local_gguf_safe(paths, repo, filename, explicit_path)
+    if found is not None and found.is_file():
+        return int(found.stat().st_size)
+    if not str(explicit_path or "").strip():
+        preset = preset_for(repo, filename)
+        if preset is not None:
+            return int(preset.size_bytes)
+    return 0
 
 
 def _ctx_per_slot(snapshot: ConfigSnapshot) -> int:

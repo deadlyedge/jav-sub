@@ -76,21 +76,59 @@ export function formatLocalModelCandidate(cand) {
   return `${label} · ${parts.join(' · ')}`;
 }
 
+const localModelState = { defaults: null, candidates: [], selected: null };
+
+export function buildLocalModelPayload(candidate, defaults = {}) {
+  if (!candidate) return null;
+  const d = defaults || {};
+  const repo = candidate.repo || d.repo || 'tencent/Hy-MT3-7B-GGUF';
+  const filename = candidate.filename || d.filename || 'Hy-MT3-7B-Q4_K_M.gguf';
+  if (candidate.source === 'preset') {
+    return {
+      LOCAL_TRANSLATION_MODEL_REPO: repo,
+      LOCAL_TRANSLATION_MODEL_FILE: filename,
+      LOCAL_TRANSLATION_GGUF_PATH: '',
+    };
+  }
+  return {
+    LOCAL_TRANSLATION_MODEL_REPO: repo,
+    LOCAL_TRANSLATION_MODEL_FILE: filename,
+    LOCAL_TRANSLATION_GGUF_PATH: candidate.path || '',
+  };
+}
+
 export async function refreshLocalModels() {
   const currentEl = byId('local-model-current');
   const listEl = byId('local-model-candidates');
+  const saveBtn = byId('btn-local-model-save');
   if (!currentEl || !listEl) return;
   try {
     const { data } = await requestJson('/api/local-models', { noCoalesce: true });
+    localModelState.defaults = (data && data.defaults) || null;
+    localModelState.candidates = (data && data.candidates) || [];
+    localModelState.selected = null;
     currentEl.textContent = formatLocalModelCurrent(data && data.current);
     listEl.textContent = '';
-    for (const cand of (data && data.candidates) || []) {
+    for (const cand of localModelState.candidates) {
       const li = document.createElement('li');
-      li.textContent = formatLocalModelCandidate(cand);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'local-model-option';
+      btn.textContent = formatLocalModelCandidate(cand);
+      btn.addEventListener('click', () => {
+        localModelState.selected = cand;
+        for (const node of listEl.querySelectorAll('.local-model-option')) {
+          node.classList.remove('is-selected');
+        }
+        btn.classList.add('is-selected');
+        if (saveBtn) saveBtn.disabled = false;
+      });
+      li.appendChild(btn);
       listEl.appendChild(li);
     }
+    if (saveBtn) saveBtn.disabled = true;
   } catch {
-    // Read-only status hint; ignore transient failures
+    // Status hint only; ignore transient failures
   }
 }
 
@@ -313,6 +351,8 @@ export function initSettingsController() {
   const filterVocCheckbox = byId('filter-vocalisations');
   const stripPunctCheckbox = byId('strip-punctuation');
   const degradedModeSel = byId('asr-degraded-mode');
+  const btnLocalModelSave = byId('btn-local-model-save');
+  const btnLocalModelDefault = byId('btn-local-model-default');
 
   const cnMirrorEnabled = byId('cn-mirror-enabled');
   const proxyEnabled = byId('proxy-enabled');
@@ -694,6 +734,49 @@ export function initSettingsController() {
       btnFetchModels.disabled = false;
     }
   });
+
+  if (btnLocalModelSave) {
+    btnLocalModelSave.addEventListener('click', async () => {
+      const payload = buildLocalModelPayload(localModelState.selected, localModelState.defaults || {});
+      if (!payload) {
+        showToast('请先选择一个本地模型', 'warn');
+        return;
+      }
+      btnLocalModelSave.disabled = true;
+      try {
+        const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
+        const warning = (data && data.local_model_warning) || '';
+        showToast(warning || '模型已切换，下一个任务生效', warning ? 'warn' : 'ok');
+        await refreshLocalModels();
+        void refreshModelRequirements(false);
+      } catch (err) {
+        btnLocalModelSave.disabled = false;
+        showToast(err.message, 'error');
+      }
+    });
+  }
+
+  if (btnLocalModelDefault) {
+    btnLocalModelDefault.addEventListener('click', async () => {
+      const defaults = localModelState.defaults || {};
+      const payload = buildLocalModelPayload(
+        { source: 'preset', repo: defaults.repo, filename: defaults.filename },
+        defaults
+      );
+      btnLocalModelDefault.disabled = true;
+      try {
+        const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
+        const warning = (data && data.local_model_warning) || '';
+        showToast(warning || '已恢复默认本地翻译模型，下一个任务生效', warning ? 'warn' : 'ok');
+        await refreshLocalModels();
+        void refreshModelRequirements(false);
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        btnLocalModelDefault.disabled = false;
+      }
+    });
+  }
 
   async function saveTranslationSettings(notify = true) {
     const payload = {};
