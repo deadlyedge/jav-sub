@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from asr.cache import AsrChunkCache, compute_asr_signature
 from asr.chunking import AudioChunkSpec, plan_seam_window_spec, slice_seam_window_wav
+from asr.degradation import ACTION_ABORT, ACTION_WARN, MODE_STRICT, policy_from_snapshot
 from asr.moss_ggml_engine import (
     DEFAULT_ASR_MAX_MANUAL_PARALLEL,
     DEFAULT_BASE_N_CTX,
@@ -875,10 +876,7 @@ class AsrWorkerManager:
                     on_warning(msg)
 
             total_audio_duration_s = sum(max(0.0, float(c.duration_s)) for c in chunks)
-            max_allowed_empty_s = min(
-                _DEGRADED_EMPTY_MAX_SECONDS,
-                total_audio_duration_s * _DEGRADED_EMPTY_MAX_RATIO,
-            )
+            degrade_policy = policy_from_snapshot(snapshot, total_duration_s=total_audio_duration_s)
             global_degraded_ranges: list[dict[str, Any]] = []
             degraded_empty_duration_s = 0.0
 
@@ -935,16 +933,37 @@ class AsrWorkerManager:
                 degraded_empty_duration_s += chunk_empty_dur
                 global_degraded_ranges.extend(chunk_degraded_global)
 
-                if chunk_empty_ranges and degraded_empty_duration_s > max_allowed_empty_s + 1e-6:
+                degrade_decision = degrade_policy.evaluate(
+                    degraded_empty_duration_s,
+                    has_new_empty=bool(chunk_empty_ranges),
+                )
+                if degrade_decision.action == ACTION_ABORT:
                     span_desc = "、".join(
                         f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
                         for r in chunk_empty_ranges
                     )
+                    limit_label = "告警线" if degrade_decision.mode == MODE_STRICT else "硬顶"
+                    knob_hint = (
+                        "ASR_DEGRADED_WARN_SECONDS / ASR_DEGRADED_WARN_RATIO"
+                        if degrade_decision.mode == MODE_STRICT
+                        else "ASR_DEGRADED_HARD_SECONDS / ASR_DEGRADED_HARD_RATIO"
+                    )
                     raise AppError(
                         "ASR_CHUNK_FAILED",
                         f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
-                        f"累计异常空段 {degraded_empty_duration_s:.1f}s 已超过安全降级上限"
-                        "（全片 5% 且不超过 60s）。该异常分块未写入缓存，请检查音频或重试。",
+                        f"累计异常空段 {degrade_decision.accumulated_empty_s:.1f}s 已超过{limit_label} "
+                        f"{degrade_decision.threshold_s:.1f}s（降级模式={degrade_decision.mode}）。"
+                        f"该异常分块未写入缓存；可改用 warn 或调高 {knob_hint} 后重试。",
+                    )
+                if degrade_decision.action == ACTION_WARN:
+                    span_desc = "、".join(
+                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                        for r in chunk_empty_ranges
+                    )
+                    _emit_warning(
+                        f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
+                        f"累计异常空段 {degrade_decision.accumulated_empty_s:.1f}s 已超过告警线 "
+                        f"{degrade_decision.threshold_s:.1f}s（降级模式={degrade_decision.mode}），已继续处理其余分块。"
                     )
 
                 init_tok = resp.get("initial_generated_tokens")
@@ -1318,10 +1337,6 @@ _BISECT_SAMPLE_RATE = 16000
 _BATCH_EMPTY_RECHECK_MAX_CHUNKS = 6
 _LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
 _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
-_DEGRADED_EMPTY_MAX_RATIO = 0.05
-_DEGRADED_EMPTY_MAX_SECONDS = 60.0
-
-
 def _format_hms(seconds: float) -> str:
     total = max(0, int(round(float(seconds))))
     hours, rem = divmod(total, 3600)

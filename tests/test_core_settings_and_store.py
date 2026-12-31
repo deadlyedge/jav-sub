@@ -450,3 +450,18 @@ def test_store_pause_guards_conflict_update_audio_and_cancel_priority(tmp_path: 
         assert store.claim_next_queued_job() is None
     finally:
         store.close()
+
+
+def test_asr_degradation_settings_defaults_and_invalid_mode_falls_back(tmp_path: Path) -> None:
+    ws = WorkspacePaths(tmp_path / "degradation_settings")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    assert snap.get("ASR_DEGRADED_MODE") == "warn"
+    assert snap.get("ASR_DEGRADED_WARN_SECONDS") == 60.0
+    assert snap.get("ASR_DEGRADED_WARN_RATIO") == 0.05
+    assert snap.get("ASR_DEGRADED_HARD_SECONDS") == 600.0
+    assert snap.get("ASR_DEGRADED_HARD_RATIO") == 0.30
+
+    bad = SettingsManager(ws).save({"ASR_DEGRADED_MODE": "bogus"})
+    assert bad.get("ASR_DEGRADED_MODE") == "warn"
+    assert [i.key for i in bad.issues] == ["ASR_DEGRADED_MODE"]

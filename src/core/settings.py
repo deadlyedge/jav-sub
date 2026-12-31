@@ -22,6 +22,7 @@ VALID_TRANSLATION_BACKENDS = ("llamacpp", "openai")
 VALID_GPU_BACKENDS = ("auto", "cuda", "vulkan")
 VALID_PROXY_PROTOCOLS = ("http", "https", "socks5")
 VALID_SUBTITLE_MODES = ("zh", "bilingual", "ja_only")
+VALID_DEGRADATION_MODES = ("warn", "strict", "off")
 DEFAULT_TERM_MALE = "肉棒"
 DEFAULT_TERM_FEMALE = "小穴"
 MAX_TRANSLATION_STYLE_CHARS = 400
@@ -123,6 +124,11 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("ASR_PARALLEL", "auto_or_int", "auto", minimum=1, maximum=8),
     SettingSpec("ASR_WORKER_MAX_IDLE_S", "float", "300.0", minimum=0.0, maximum=86400.0),
     SettingSpec("ASR_RESULT_CACHE_ENABLED", "bool", "1"),
+    SettingSpec("ASR_DEGRADED_MODE", "choice", "warn", choices=VALID_DEGRADATION_MODES),
+    SettingSpec("ASR_DEGRADED_WARN_SECONDS", "float", "60.0", minimum=0.0, maximum=86400.0),
+    SettingSpec("ASR_DEGRADED_WARN_RATIO", "float", "0.05", minimum=0.0, maximum=1.0),
+    SettingSpec("ASR_DEGRADED_HARD_SECONDS", "float", "600.0", minimum=0.0, maximum=86400.0),
+    SettingSpec("ASR_DEGRADED_HARD_RATIO", "float", "0.30", minimum=0.0, maximum=1.0),
     # Subtitle planning & timing
     SettingSpec("SUBTITLE_MAX_SOURCE_CHARS", "int", "32", minimum=10, maximum=120),
     SettingSpec("SUBTITLE_MAX_DISPLAY_DURATION_S", "float", "7.0", minimum=1.5, maximum=30.0),

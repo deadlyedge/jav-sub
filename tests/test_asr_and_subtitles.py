@@ -2333,7 +2333,7 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
     assert mgr1.transcribe_chunks([c_sil], snap) == []
     assert sil_calls == 1
 
-    # 4. Empty degraded duration > 5% (10s / 120s = 8.3%) -> raises ASR_CHUNK_FAILED.
+    # 4. Explicit `strict` mode keeps the old abort semantics: crossing the warn line aborts.
     def _send_over_ratio(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         if abs(float(payload["duration_s"]) - 10.0) < 0.2:
             return {
@@ -2347,17 +2347,23 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
         return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
 
     monkeypatch.setattr(mgr1, "_send_command", _send_over_ratio)
+    snap_strict = snap.with_overrides(
+        ASR_DEGRADED_MODE="strict",
+        ASR_DEGRADED_WARN_SECONDS="5",
+        ASR_DEGRADED_WARN_RATIO="0",
+    )
     with pytest.raises(AppError) as e_ratio:
         mgr1.transcribe_chunks(
             [
                 AudioChunkSpec(index=0, start_s=0.0, end_s=10.0, duration_s=10.0, wav_path=wav_base, pcm_sha256="r0"),
                 AudioChunkSpec(index=1, start_s=10.0, end_s=120.0, duration_s=110.0, wav_path=wav_base, pcm_sha256="r1"),
             ],
-            snap,
+            snap_strict,
         )
     assert e_ratio.value.code == "ASR_CHUNK_FAILED"
+    assert "告警线" in e_ratio.value.user_message and "strict" in e_ratio.value.user_message
 
-    # 5. Empty degraded duration > 60s (65s / 3600s = 1.8% <= 5% but > 60s) -> raises ASR_CHUNK_FAILED.
+    # 5. Default `warn` mode no longer aborts at 65s on a 1h film: the warn line scales to 5% (=180s here).
     def _send_over_60(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         if abs(float(payload["duration_s"]) - 65.0) < 0.2:
             return {
@@ -2371,15 +2377,14 @@ def test_asr_worker_bounded_degradation_limits_cuda_fatal_seam_and_retranslate_i
         return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
 
     monkeypatch.setattr(mgr1, "_send_command", _send_over_60)
-    with pytest.raises(AppError) as e_cap:
-        mgr1.transcribe_chunks(
-            [
-                AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="c65"),
-                AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="c3535"),
-            ],
-            snap,
-        )
-    assert e_cap.value.code == "ASR_CHUNK_FAILED"
+    segs_long = mgr1.transcribe_chunks(
+        [
+            AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="c65"),
+            AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="c3535"),
+        ],
+        snap,
+    )
+    assert [s["text"] for s in segs_long] == ["台詞"]
 
     # 6. Empty degraded range within 5%/60s, but entire video has 0 valid segments -> raises ASR_CHUNK_FAILED.
     def _send_all_empty_with_deg(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
@@ -3277,3 +3282,111 @@ def test_concurrent_batch_empty_recheck_cap_and_diagnostic_logging(
     )
     assert resp == {"event": "batch_done", "ok": True}
     assert len(done_events) == 1 and done_events[0]["item_id"] == 0
+
+
+def test_asr_degraded_mode_warn_hard_cap_off_and_warn_dedupe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from asr import worker as worker_mod
+    from asr.chunking import AudioChunkSpec
+    from core.errors import AppError
+
+    ws = WorkspacePaths(tmp_path / "asr_mode_ws")
+    ws.ensure_runtime_dirs()
+    snap = SettingsManager(ws).current()
+    wav_base = tmp_path / "mode.wav"
+    wav_base.write_bytes(b"RIFF")
+    pair = SimpleNamespace(model_path=wav_base, mmproj_path=wav_base, model_sha256="msha", mmproj_sha256="psha")
+
+    def _make_mgr() -> worker_mod.AsrWorkerManager:
+        mgr = worker_mod.AsrWorkerManager(ws, gpu=GpuCoordinator())
+        monkeypatch.setattr(worker_mod, "require_cuda_gpu", lambda **_kw: None)
+        monkeypatch.setattr(worker_mod, "ensure_llama_runtime", lambda *_a, **_kw: tmp_path)
+        monkeypatch.setattr(worker_mod, "inspect_local_asr_pair", lambda *_a, **_kw: pair)
+        monkeypatch.setattr(worker_mod, "ensure_asr_model_pair", lambda *_a, **_kw: pair)
+        monkeypatch.setattr(mgr, "_ensure_worker_loaded", lambda *_a, **_kw: object())
+        monkeypatch.setattr(mgr, "_schedule_idle_shutdown", lambda *_a, **_kw: None)
+        return mgr
+
+    def _send_for(empty_durations: tuple[float, ...]):
+        def _send(_proc: Any, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            dur = float(payload["duration_s"])
+            if any(abs(dur - d) < 0.2 for d in empty_durations):
+                return {
+                    "ok": True,
+                    "segments": [],
+                    "loop_detected": True,
+                    "truncated_at_cap": False,
+                    "degraded_ranges": [{"start": 0.0, "end": dur, "reason": "loop_detected", "empty": True}],
+                    "used_enhanced_retry": True,
+                }
+            return {"ok": True, "segments": [{"start": 1.0, "end": 2.0, "text": "台詞", "speaker": "S01"}]}
+
+        return _send
+
+    # A. Warn mode aborts once the hard cap is crossed, with a message naming the cap, mode and knobs.
+    mgr = _make_mgr()
+    monkeypatch.setattr(mgr, "_send_command", _send_for((65.0,)))
+    hard_snap = snap.with_overrides(
+        ASR_DEGRADED_MODE="warn",
+        ASR_DEGRADED_WARN_SECONDS="30",
+        ASR_DEGRADED_WARN_RATIO="0",
+        ASR_DEGRADED_HARD_SECONDS="50",
+        ASR_DEGRADED_HARD_RATIO="0",
+    )
+    with pytest.raises(AppError) as e_hard:
+        mgr.transcribe_chunks(
+            [
+                AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="hard65"),
+                AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="hard3535"),
+            ],
+            hard_snap,
+        )
+    assert e_hard.value.code == "ASR_CHUNK_FAILED"
+    hard_msg = e_hard.value.user_message
+    assert "硬顶" in hard_msg and "50.0" in hard_msg and "warn" in hard_msg and "ASR_DEGRADED" in hard_msg
+
+    # B. Crossing the warn line (below the hard cap) warns exactly once and keeps the task alive.
+    mgr2 = _make_mgr()
+    monkeypatch.setattr(mgr2, "_send_command", _send_for((40.0,)))
+    warn_snap = snap.with_overrides(
+        ASR_DEGRADED_MODE="warn",
+        ASR_DEGRADED_WARN_SECONDS="20",
+        ASR_DEGRADED_WARN_RATIO="0",
+    )
+    warns: list[str] = []
+    segs = mgr2.transcribe_chunks(
+        [
+            AudioChunkSpec(index=0, start_s=0.0, end_s=40.0, duration_s=40.0, wav_path=wav_base, pcm_sha256="w0"),
+            AudioChunkSpec(index=1, start_s=40.0, end_s=80.0, duration_s=40.0, wav_path=wav_base, pcm_sha256="w1"),
+            AudioChunkSpec(index=2, start_s=80.0, end_s=180.0, duration_s=100.0, wav_path=wav_base, pcm_sha256="w2"),
+        ],
+        warn_snap,
+        on_warning=warns.append,
+    )
+    assert [s["text"] for s in segs] == ["台詞"]
+    assert sum("告警线" in w for w in warns) == 1
+
+    # C. `off` mode records degraded ranges without any threshold decision.
+    mgr3 = _make_mgr()
+    monkeypatch.setattr(mgr3, "_send_command", _send_for((65.0,)))
+    off_snap = snap.with_overrides(
+        ASR_DEGRADED_MODE="off",
+        ASR_DEGRADED_WARN_SECONDS="0",
+        ASR_DEGRADED_WARN_RATIO="0",
+        ASR_DEGRADED_HARD_SECONDS="0",
+        ASR_DEGRADED_HARD_RATIO="0",
+    )
+    degraded_out: list[dict[str, Any]] = []
+    segs_off = mgr3.transcribe_chunks(
+        [
+            AudioChunkSpec(index=0, start_s=0.0, end_s=65.0, duration_s=65.0, wav_path=wav_base, pcm_sha256="o65"),
+            AudioChunkSpec(index=1, start_s=65.0, end_s=3600.0, duration_s=3535.0, wav_path=wav_base, pcm_sha256="o3535"),
+        ],
+        off_snap,
+        out_degraded_ranges=degraded_out,
+    )
+    assert [s["text"] for s in segs_off] == ["台詞"]
+    assert degraded_out and degraded_out[0]["empty"] is True
