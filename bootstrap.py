@@ -39,6 +39,10 @@ GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/jaykwok/jav-sub/releas
 PYPI_UV_JSON_URL = "https://pypi.org/pypi/uv/json"
 PYPI_PROBE_HOST_URL = "https://pypi.org/simple/"
 CN_PYPI_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
+CN_PYPI_SIMPLE_MIRRORS = (
+    CN_PYPI_SIMPLE_URL,
+    "https://mirrors.cloud.tencent.com/pypi/simple",
+)
 CN_PYPI_UV_SIMPLE_URL = "https://pypi.tuna.tsinghua.edu.cn/simple/uv/"
 CN_PYTHON_INSTALL_MIRRORS = (
     "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/",
@@ -294,7 +298,7 @@ def read_local_version(base: Path = ROOT) -> str:
             return m.group(1).strip()
     except OSError:
         pass
-    return "1.1.21"
+    return "1.1.22"
 
 
 def _user_agent(base: Path = ROOT) -> str:
@@ -860,22 +864,30 @@ def _sync_environment_with_cn_mirror(
             if not venv_ok:
                 raise RuntimeError("通过国内镜像准备 Python 运行时失败")
 
-        install_cmd = [
-            str(uv_exe),
-            "pip",
-            "install",
-            "--python",
-            str(venv_python_exe(base)),
-            "--require-hashes",
-            "--default-index",
-            CN_PYPI_SIMPLE_URL,
-            *no_cache_args,
-            "-r",
-            str(req_path),
-        ]
-        inst_res = subprocess.run(install_cmd, cwd=str(base), env=env, **sync_kw)
-        if inst_res.returncode != 0:
-            raise RuntimeError(f"国内镜像安装依赖失败 (退出码 {inst_res.returncode})")
+        pypi_candidates: tuple[str, ...] = (*CN_PYPI_SIMPLE_MIRRORS, "")
+        last_rc = 1
+        for idx, index_url in enumerate(pypi_candidates):
+            install_cmd = [
+                str(uv_exe),
+                "pip",
+                "install",
+                "--python",
+                str(venv_python_exe(base)),
+                "--require-hashes",
+                *(("--default-index", index_url) if index_url else ()),
+                *no_cache_args,
+                "-r",
+                str(req_path),
+            ]
+            inst_res = subprocess.run(install_cmd, cwd=str(base), env=env, **sync_kw)
+            last_rc = int(inst_res.returncode)
+            if last_rc == 0:
+                break
+            if idx + 1 < len(pypi_candidates):
+                next_label = "备用国内 PyPI 镜像" if pypi_candidates[idx + 1] else "官方 PyPI"
+                print(f"当前 PyPI 镜像安装依赖失败，自动回退至{next_label}...", flush=True)
+        else:
+            raise RuntimeError(f"国内镜像与官方源安装依赖均失败 (退出码 {last_rc})")
     finally:
         req_path.unlink(missing_ok=True)
 

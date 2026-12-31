@@ -41,7 +41,7 @@
 安装完成后，也可在控制台左侧展开 **网络设置**：
 
 - **国内镜像加速**（配置键 `CN_MIRROR_ENABLED`，默认关闭，可与网络代理同时开启）：
-  - Python 依赖与运行时使用清华 PyPI 与南京大学 / 阿里云国内镜像（保持锁定哈希校验）；
+  - Python 依赖与运行时使用清华 / 腾讯云 PyPI 与南京大学 / 阿里云国内镜像（保持锁定哈希校验，失败自动回退官方源）；
   - 本地翻译模型 `Hy-MT3-7B-GGUF` 优先通过魔搭社区腾讯官方仓国内镜像下载并校验 SHA-256，失败自动回退 Hugging Face；
   - 语音识别模型默认切换至 `https://hf-mirror.com`（若在 `config/config.json` 中显式填写了 `HF_ENDPOINT`，始终以手动填写地址为最高优先级）；
   - 模型与运行库下载均支持 HTTP `Range` 断点续传，中断后再次运行可从已下载进度继续。
@@ -126,6 +126,12 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 
 语音识别与本地翻译优先使用 NVIDIA CUDA 13 加速（Turing / RTX 20 / GTX 16 及以上，计算能力 ≥ 7.5）；不支持 CUDA 13 的旧款 NVIDIA 独立显卡（如 GTX 10 系列，计算能力 < 7.5，实验性）、AMD 独立显卡（请使用较新 AMD Adrenalin 驱动）及 Intel Arc 独立显卡（请使用较新 Intel Graphics 驱动）均自动使用 Vulkan 后端，不支持核显或 CPU 回退。显卡物理显存门槛为 **≥ 8 GB**（`GPU_MIN_PHYSICAL_VRAM_MB` 默认 `7168`，可兼容实际报告 `7949–8192 MiB` 的各类 8 GB 显卡）。如需在不下载模型的情况下单独验证运行库与显卡驱动自检，可执行 `.\jav-sub-cli.cmd models prepare --runtime-only`（支持 `--set GPU_BACKEND=vulkan --json`）。
 
+### 多显卡并行调度
+
+机器装有多张符合显存门槛（≥ 8 GB）的同后端独立显卡（如双 Intel Arc A770 或双 NVIDIA 独显）时，桌面端队列与 CLI 批处理均默认启用**任务级多卡并行**：全队共享统一 FIFO 队列，每张空闲显卡按队首顺序自动领取并独立执行一个完整任务（各自拥有独立的识别进程、本地翻译实例与显存调度，不跨卡拆模型）；单卡机器保持原样单路执行。
+
+- `GPU_MAX_WORKERS`：多卡并行任务数上限（默认 `auto`，按检测到的合资格独立显卡数量自动启用；可在 `config/config.json` 或 CLI `--set` 中设为 `1`–`8`，设为 `1` 可随时限制为单卡运行）。
+
 ### 语音识别与自定义模型
 
 长视频会自动在低能量停顿处按默认 180 秒目标上限分块识别（尾段过短时最多顺延 15% 合并，避免切出极短碎片），并结合原文句末与停顿边界整理字幕时间轴。常用高级配置项可在 `config/config.json` 中设置：
@@ -133,6 +139,7 @@ API 翻译与本地翻译均按批处理，遇到空译文、原文回显、假�
 - `ASR_MODEL_REPO` / `ASR_MODEL_FILE` / `ASR_MMPROJ_FILE`：切换默认语音识别仓库或文件名（例如切换为原版 MOSS 等兼容 GGUF 模型）。
 - `ASR_GGUF_PATH` / `ASR_MMPROJ_PATH`：直接指定本地 GGUF 主模型与音频投影文件路径。
 - `ASR_PARALLEL`：语音识别并发槽位数（默认 `auto`，按显卡类型与可用显存自动选择多路 F16 共享 KV 池并发，8 GB NVIDIA 显卡通常自动启用 4 路、12–16 GB 自动扩展至 6 路、24 GB+ 自动扩展至 8 路，并按每块最坏上下文预算动态准入与补位）；也可在 `config/config.json` 或 CLI `--set` 中手动指定 `1`–`8`（设为 `1` 可切回单路串行便于兼容性排查）。
+- `ASR_DEGRADED_MODE` / `ASR_DEGRADED_*` 与 `ASR_DEGRADED_TOLERANCE`：语音识别未恢复异常空段的容错策略（所有档位均自动豁免高置信纯背景音/纯发声循环、禁止将异常分块写入缓存，并在存在未恢复异常且全片无有效字幕时中止报错）。本 fork 默认采用两级阈值的 `warn` 策略：**告警线** `min(max(ASR_DEGRADED_WARN_SECONDS, 全片 × ASR_DEGRADED_WARN_RATIO), 全片 × 50%)`（默认 `60s / 5%`，首次越线只告警一次并继续跑完），**硬顶** `max(ASR_DEGRADED_HARD_SECONDS, 全片 × ASR_DEGRADED_HARD_RATIO)`（默认 `600s / 30%`，超过才中止任务）；`ASR_DEGRADED_MODE` 可选 `warn`（默认）/ `strict`（越过告警线即中止）/ `off`（只记录不判定），其中 `warn` 可在控制台 **翻译设置 → 语音识别容错** 中直接切换。上游 v1.1.22 的 `ASR_DEGRADED_TOLERANCE` 兼容预设继续生效：`strict` 强制任何未恢复空段即中止；`relaxed` 把硬顶收紧为 `min(360s, 全片 20%)`；`auto`（默认）完全由上述五个键决定。
 - `ASR_SOURCE_LANG`：指定源视频语音语言（如 `en`、`ru`、`ko`、`auto`，留空默认按日语优化），同步控制多音轨匹配、ASR 提示词与翻译提示词；也可在命令行通过 `--source-lang` 单次覆盖。
 - `ASR_HOTWORDS`：补充人名、专有名词等识别热词。
 - `AUDIO_PREFETCH_CONCURRENCY`：批量队列与 CLI 批处理的后台音频预提取并发数（默认 `auto`）。`auto` 模式下检测到 UNC / 映射网络盘，或本轮实测某来源提取明显较慢时自动开启单路预取，使后续任务的音频提取与当前任务的 GPU 推理重叠，本地快盘默认关闭；设为 `0` 完全关闭；若使用支持多连接叠加带宽的云盘或高速存储，可在 `config/config.json` 或 CLI `--set` 中手动设为 `1`–`3`（严格限制并发提取与待消费临时音频总数，并额外保留至少 2 GiB 磁盘余量）。

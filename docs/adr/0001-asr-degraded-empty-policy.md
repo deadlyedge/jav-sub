@@ -25,3 +25,11 @@
 - 真正的垃圾输出仍由「全片零有效字幕」「零可导出字幕」两道既有兜底拦截。
 - 用户的损失从「任务失败」变成「任务完成但标记 N 段可能缺字幕」，因此界面必须展示**降级区间**，否则就是静默降级。
 - 现有 pin 住旧阈值的回归测试要按新语义改写。
+
+## 与上游 v1.1.22 的衔接（2026-12-31 合并）
+
+上游 v1.1.22 针对 issue #43 自行加入了 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`；`auto` 5% / 300s，`relaxed` 20% / 360s，`strict` 0 / 0）与非语音循环豁免。合并后本 fork 保留五个 `ASR_DEGRADED_*` 键作为主策略（默认 `warn`），并把 `ASR_DEGRADED_TOLERANCE` 当作兼容预设叠加在策略之上（`degradation.policy_from_snapshot`）：
+
+- `strict`：强制 `strict` 模式且告警线为 `0`，任何未恢复**降级空段**即中止（等价上游 `strict`）；
+- `relaxed`：**硬顶**收紧为 `min(360s, 全片 20%)`（等价上游 `relaxed` 的上限，首次越线仍只告警一次）；
+- `auto`（默认）：完全由五个键决定（即本 ADR 的默认 `warn` 策略，与上游 `auto` 的超限即中止不同）。

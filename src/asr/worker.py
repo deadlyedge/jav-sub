@@ -29,11 +29,13 @@ from asr.moss_spec import (
     build_moss_prompt,
     compute_moss_max_new_tokens,
     detect_moss_repetition_loop,
-    has_moss_speech_text,
     has_moss_structural_markers,
+    inspect_moss_raw_structure,
+    is_allowlisted_non_speech_event,
     normalize_japanese_text,
     parse_moss_transcript,
 )
+from subtitles.vocalisation import classify_vocalisation_tokens
 from core.errors import (
     AppError,
     FatalCudaError,
@@ -44,6 +46,8 @@ from core.errors import (
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
     GpuCoordinator,
+    GpuTarget,
+    SlotFileLockGuard,
     allow_all_vulkan_discrete_devices,
     require_cuda_gpu,
     terminate_process_tree,
@@ -59,9 +63,26 @@ logger = logging.getLogger(__name__)
 class AsrWorkerManager:
     """Manages a single warm `asr.worker` child process coordinated by `GpuCoordinator`."""
 
-    def __init__(self, paths: WorkspacePaths, gpu: GpuCoordinator) -> None:
+    def __init__(
+        self,
+        paths: WorkspacePaths,
+        gpu: GpuCoordinator,
+        *,
+        gpu_index: int = 0,
+        gpu_target: GpuTarget | None = None,
+        slot_lock: SlotFileLockGuard | None = None,
+        has_peers_fn: Callable[[], bool] | None = None,
+        idle_poll_interval_s: float = 0.5,
+    ) -> None:
         self.paths = paths
         self.gpu = gpu
+        self.gpu_target = gpu_target
+        self.gpu_index = (
+            max(0, int(gpu_target.probe_index)) if gpu_target is not None else max(0, int(gpu_index))
+        )
+        self._slot_lock = slot_lock
+        self._has_peers_fn = has_peers_fn
+        self._idle_poll_interval_s = max(0.05, float(idle_poll_interval_s))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._loaded_base_key: tuple[Any, ...] | None = None
@@ -85,6 +106,8 @@ class AsrWorkerManager:
             self._loaded_auto = False
             self._loaded_cold_single = False
         if proc is None:
+            if self._slot_lock is not None:
+                self._slot_lock.mark_asr_resident(False)
             return True
 
         def _close_pipes(*, close_stdout: bool = True) -> None:
@@ -98,6 +121,8 @@ class AsrWorkerManager:
 
         if proc.poll() is not None:
             _close_pipes()
+            if self._slot_lock is not None:
+                self._slot_lock.mark_asr_resident(False)
             return True
         if not force:
             try:
@@ -107,6 +132,8 @@ class AsrWorkerManager:
                     proc.stdin.close()
                 proc.wait(timeout=4.0)
                 _close_pipes()
+                if self._slot_lock is not None:
+                    self._slot_lock.mark_asr_resident(False)
                 return True
             except Exception:
                 pass
@@ -120,6 +147,8 @@ class AsrWorkerManager:
             self.gpu.record_stuck_process("asr", proc)
             return False
         _close_pipes()
+        if self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(False)
         return True
 
     def _ensure_worker_stopped(self, *, force: bool = False) -> None:
@@ -134,15 +163,107 @@ class AsrWorkerManager:
             self._idle_timer.cancel()
             self._idle_timer = None
 
+    def _schedule_idle_tick_unlocked(self, deadline: float, *, force_poll: bool = False) -> None:
+        if force_poll:
+            delay = self._idle_poll_interval_s
+        else:
+            remaining = max(0.0, deadline - time.monotonic())
+            delay = (
+                min(self._idle_poll_interval_s, remaining)
+                if self._has_peers_fn is not None
+                else remaining
+            )
+            delay = max(0.01, delay)
+        timer = threading.Timer(delay, self._on_idle_tick, args=(deadline,))
+        timer.daemon = True
+        timer.start()
+        self._idle_timer = timer
+
+    def _reap_dead_proc_or_schedule(
+        self,
+        deadline: float,
+        *,
+        clear_timer: bool = False,
+        schedule: bool = False,
+        force_poll: bool = False,
+    ) -> bool:
+        """Reap an exited idle child process (releasing its slot lock) or optionally schedule the next tick.
+
+        Returns True iff a live child process remains attached.
+        """
+        dead_proc: subprocess.Popen[str] | None = None
+        with self._lock:
+            if clear_timer:
+                self._idle_timer = None
+            if self._proc is None:
+                return False
+            if self._proc.poll() is not None:
+                dead_proc = self._proc
+                self._proc = None
+                self._loaded_base_key = None
+                self._loaded_parallel = 1
+                self._loaded_ctx = DEFAULT_BASE_N_CTX
+                self._loaded_unified = False
+                self._loaded_auto = False
+                self._loaded_cold_single = False
+            elif schedule and self._idle_timer is None:
+                self._schedule_idle_tick_unlocked(deadline, force_poll=force_poll)
+                return True
+            else:
+                return True
+        for pipe in (getattr(dead_proc, "stdin", None), getattr(dead_proc, "stdout", None)):
+            if pipe is not None and not getattr(pipe, "closed", False):
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        with self._lock:
+            still_empty = self._proc is None
+        if still_empty and self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(False)
+        return False
+
+    def _on_idle_tick(self, deadline: float) -> None:
+        if not self._reap_dead_proc_or_schedule(deadline, clear_timer=True, schedule=False):
+            return
+        if self._slot_lock is not None and self._slot_lock.is_job_held():
+            # Job still holds GPU (e.g. online API translation after ASR): preserve original deadline
+            # and keep polling at normal interval so idle shutdown never gets dropped or tight-spins.
+            self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=True)
+            return
+        peer_present = False
+        if self._has_peers_fn is not None:
+            try:
+                peer_present = bool(self._has_peers_fn())
+            except Exception:
+                peer_present = False
+        if peer_present or time.monotonic() >= deadline:
+            if self._slot_lock is not None and self._slot_lock.is_job_held():
+                self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=True)
+                return
+            if peer_present:
+                logger.info("Evicting idle ASR worker to yield GPU to another workspace instance.")
+            self.shutdown()
+            return
+        self._reap_dead_proc_or_schedule(deadline, schedule=True, force_poll=False)
+
     def _schedule_idle_shutdown(self, max_idle_s: float) -> None:
+        if max_idle_s <= 0:
+            self.shutdown()
+            return
+        if self._has_peers_fn is not None:
+            try:
+                if self._has_peers_fn():
+                    self.shutdown()
+                    return
+            except Exception:
+                pass
         with self._lock:
             self._cancel_idle_timer_unlocked()
-            if max_idle_s <= 0 or self._proc is None:
+            if self._proc is None:
                 return
-            timer = threading.Timer(max_idle_s, self.shutdown)
-            timer.daemon = True
-            timer.start()
-            self._idle_timer = timer
+            deadline = time.monotonic() + float(max_idle_s)
+            self._schedule_idle_tick_unlocked(deadline)
 
     def _spawn_worker_command(self) -> list[str]:
         return [sys.executable, "-m", "asr.worker"]
@@ -196,6 +317,9 @@ class AsrWorkerManager:
         model_sha256: str = "",
         mmproj_sha256: str = "",
         gpu_index: int = 0,
+        gpu_device_name: str = "",
+        expected_gpu_name: str = "",
+        expected_gpu_total_mb: int = 0,
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
         n_seq_max: int = 1,
@@ -211,6 +335,9 @@ class AsrWorkerManager:
         req_unified = bool(kv_unified) if req_seq_max > 1 else False
         req_auto = bool(auto_fallback_parallel)
         eff_backend = str(backend or "").strip().lower()
+        eff_dev_name = str(gpu_device_name or "").strip()
+        eff_exp_name = str(expected_gpu_name or "").strip()
+        eff_exp_vram = max(0, int(expected_gpu_total_mb or 0))
         base_key = (
             str(runtime_dir),
             str(model_path),
@@ -218,6 +345,9 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(gpu_index),
+            eff_dev_name,
+            eff_exp_name,
+            eff_exp_vram,
             eff_backend,
             bool(allow_non_amd_vulkan),
         )
@@ -258,7 +388,8 @@ class AsrWorkerManager:
         if eff_backend != "vulkan":
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
 
-        log_path = self.paths.logs_dir / f"asr-worker-{int(time.time())}.log"
+        log_suffix = f"-gpu{self.gpu_index}" if self.gpu_index > 0 else ""
+        log_path = self.paths.logs_dir / f"asr-worker{log_suffix}-{int(time.time())}.log"
         log_handle = log_path.open("a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
@@ -283,6 +414,8 @@ class AsrWorkerManager:
             self._loaded_unified = False
             self._loaded_auto = False
             self._loaded_cold_single = False
+        if self._slot_lock is not None:
+            self._slot_lock.mark_asr_resident(True)
 
         resp = self._send_command(
             proc,
@@ -292,6 +425,9 @@ class AsrWorkerManager:
                 "model_path": str(model_path),
                 "mmproj_path": str(mmproj_path),
                 "gpu_index": int(gpu_index),
+                "gpu_device_name": eff_dev_name,
+                "expected_gpu_name": eff_exp_name,
+                "expected_gpu_total_mb": eff_exp_vram,
                 "backend": eff_backend,
                 "allow_non_amd_vulkan": bool(allow_non_amd_vulkan),
                 "n_seq_max": req_seq_max,
@@ -669,11 +805,40 @@ class AsrWorkerManager:
                 return self._flatten_global_segments(chunks, global_map)
 
         min_vram = int(snapshot.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
-        selected_gpu = require_cuda_gpu(gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot)
+        selected_gpu = require_cuda_gpu(
+            gpu_index=self.gpu_index,
+            gpu_target=self.gpu_target,
+            min_physical_vram_mb=min_vram,
+            snapshot=snapshot,
+        )
         worker_backend = str(getattr(selected_gpu, "backend", "") or "").strip().lower()
         worker_gpu_index = (
             int(selected_gpu.index)
-            if selected_gpu is not None and worker_backend == "cuda"
+            if selected_gpu is not None
+            else (
+                int(self.gpu_target.device_index)
+                if self.gpu_target is not None
+                else int(self.gpu_index)
+            )
+        )
+        worker_gpu_name = (
+            str(self.gpu_target.runtime_name).strip()
+            if (self.gpu_target is not None and str(self.gpu_target.runtime_name).strip())
+            else (
+                str(getattr(selected_gpu, "runtime_name", "") or "").strip()
+                or (f"CUDA{worker_gpu_index}" if worker_backend == "cuda" else "")
+            )
+        )
+        expected_vk_name = (
+            (str(self.gpu_target.name).strip() if self.gpu_target is not None else "")
+            or str(getattr(selected_gpu, "name", "") or "").strip()
+            if worker_backend == "vulkan"
+            else ""
+        )
+        expected_vk_vram = (
+            (int(self.gpu_target.total_mb) if self.gpu_target is not None else 0)
+            or int(getattr(selected_gpu, "total_mb", 0) or 0)
+            if worker_backend == "vulkan"
             else 0
         )
 
@@ -733,6 +898,9 @@ class AsrWorkerManager:
             str(model_sha256 or "").lower(),
             str(mmproj_sha256 or "").lower(),
             int(worker_gpu_index),
+            worker_gpu_name,
+            expected_vk_name,
+            expected_vk_vram,
             worker_backend,
             bool(allow_non_amd_vk),
         )
@@ -759,7 +927,10 @@ class AsrWorkerManager:
                 plan_gpu = selected_gpu
                 if selected_gpu is not None and (had_old_worker or raw_asr_parallel == "auto"):
                     refreshed = require_cuda_gpu(
-                        gpu_index=0, min_physical_vram_mb=min_vram, snapshot=snapshot
+                        gpu_index=self.gpu_index,
+                        gpu_target=self.gpu_target,
+                        min_physical_vram_mb=min_vram,
+                        snapshot=snapshot,
                     )
                     if refreshed is not None:
                         plan_gpu = refreshed
@@ -790,6 +961,9 @@ class AsrWorkerManager:
                     model_sha256=model_sha256,
                     mmproj_sha256=mmproj_sha256,
                     gpu_index=worker_gpu_index,
+                    gpu_device_name=worker_gpu_name,
+                    expected_gpu_name=expected_vk_name,
+                    expected_gpu_total_mb=expected_vk_vram,
                     backend=worker_backend,
                     allow_non_amd_vulkan=allow_non_amd_vk,
                     n_seq_max=asr_plan.parallel,
@@ -827,6 +1001,9 @@ class AsrWorkerManager:
                             model_sha256=model_sha256,
                             mmproj_sha256=mmproj_sha256,
                             gpu_index=worker_gpu_index,
+                            gpu_device_name=worker_gpu_name,
+                            expected_gpu_name=expected_vk_name,
+                            expected_gpu_total_mb=expected_vk_vram,
                             backend=worker_backend,
                             allow_non_amd_vulkan=allow_non_amd_vk,
                             n_seq_max=1,
@@ -1020,9 +1197,16 @@ class AsrWorkerManager:
                     )
 
                 by_index[ch.index] = segs
-                if trunc_flag or loop_flag or chunk_degraded_global or used_enhanced_retry:
+                suspicious_empty_bisect = bool(resp.get("bisected")) and not segs
+                if (
+                    trunc_flag
+                    or loop_flag
+                    or chunk_degraded_global
+                    or used_enhanced_retry
+                    or suspicious_empty_bisect
+                ):
                     logger.warning(
-                        "ASR chunk %s (%.1fs) ended with degraded/enhanced flag; skipping cache write "
+                        "ASR chunk %s (%.1fs) ended with degraded/enhanced/empty-bisect flag; skipping cache write "
                         "(backend=%s, parallel=%d, n_ctx=%d, gen_tokens=%s, segments=%d).",
                         ch.index,
                         ch.duration_s,
@@ -1331,6 +1515,55 @@ _LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
 _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
 
 
+def is_high_confidence_vocalisation_loop(raw_text: str) -> bool:
+    """Return True iff ALL raw non-structural text consists strictly of >=3 explicit moan tokens.
+
+    Unlike subtitle filtering (`classify_vocalisation_text`), this ASR integrity check inspects
+    every raw text chunk token-by-token without promotion: any question, backchannel (`うん`/`え`),
+    real dialogue, or speakerless mixed speech immediately disqualifies exemption.
+    """
+    plain_chunks, _event_tags, has_empty_brackets = inspect_moss_raw_structure(raw_text)
+    if has_empty_brackets or not plain_chunks:
+        return False
+    explicit_moan_tokens = 0
+    for chunk in plain_chunks:
+        token_classes, has_question = classify_vocalisation_tokens(chunk)
+        if has_question:
+            return False
+        if not token_classes:
+            continue
+        for cls in token_classes:
+            if cls not in ("moan_core", "moan_o"):
+                return False
+            explicit_moan_tokens += 1
+    return explicit_moan_tokens >= 3
+
+
+def is_high_confidence_non_speech_loop(raw_text: str) -> bool:
+    """Unified parent+leaf check: True iff raw loop output is exclusively allowlisted non-speech.
+
+    Allows ONLY:
+    - Repeated allowlisted non-speech event tags (e.g. `[音楽]`, `[breath]`, `[laughter]`,
+      explicitly excluding `[inaudible]` and any unknown tags), and/or
+    - High-confidence explicit moan loops (`>= 3` explicit moan tokens, zero mixed dialogue/backchannels).
+    Never exempts empty-bracket collapses (`[]`), `[inaudible]`, unknown tags, or empty text.
+    """
+    plain_chunks, event_tags, has_empty_brackets = inspect_moss_raw_structure(raw_text)
+    if has_empty_brackets:
+        return False
+    if any(not is_allowlisted_non_speech_event(tag) for tag in event_tags):
+        return False
+    if plain_chunks:
+        return is_high_confidence_vocalisation_loop(raw_text)
+    return bool(event_tags)
+
+
+def _initial_output_has_substantive_speech(raw_text: str, *, duration_s: float) -> bool:
+    """Return True unless raw output is confirmed high-confidence non-speech."""
+    del duration_s
+    return not is_high_confidence_non_speech_loop(raw_text)
+
+
 def _format_hms(seconds: float) -> str:
     total = max(0, int(round(float(seconds))))
     hours, rem = divmod(total, 3600)
@@ -1445,9 +1678,7 @@ def transcribe_audio_with_bisect(
     degraded = bool(out.truncated_at_cap) or loop_hit
 
     if degraded and _depth < max_depth and duration_s > min_split_duration_s and len(audio) >= sample_rate * 4:
-        initial_had_speech = bool(
-            parse_moss_transcript(out.text, duration_s=duration_s)
-        ) or has_moss_speech_text(out.text)
+        initial_exempt_non_speech = bool(loop_hit) and is_high_confidence_non_speech_loop(out.text)
         split_idx = _pick_low_energy_split_index(audio, sr=sample_rate)
         left_audio = audio[:split_idx]
         right_audio = audio[split_idx:]
@@ -1521,7 +1752,7 @@ def transcribe_audio_with_bisect(
                 }
             )
         merged_degraded.sort(key=lambda item: (item["start"], item["end"]))
-        unrecovered_speech_loss = not merged and not merged_degraded and initial_had_speech
+        unrecovered_speech_loss = not merged and not merged_degraded and not initial_exempt_non_speech
         if unrecovered_speech_loss:
             merged_degraded.append(
                 {
@@ -1554,6 +1785,13 @@ def transcribe_audio_with_bisect(
 
     segments = _extract_segments_from_decode(out, duration_s, loop_detected=loop_hit)
     trunc_hit = bool(out.truncated_at_cap)
+    initial_loop_hit = bool(loop_hit)
+    initial_trunc_hit = trunc_hit
+    initial_exempt_non_speech = (
+        initial_loop_hit
+        and not initial_trunc_hit
+        and is_high_confidence_non_speech_loop(out.text)
+    )
     raw_text = out.text
     gen_tokens = int(out.generated_tokens)
     used_enhanced_retry = False
@@ -1584,8 +1822,22 @@ def transcribe_audio_with_bisect(
             loop_hit = retry_loop
             trunc_hit = retry_trunc
 
+    # If enhanced retry recovered 0 cues, never let retry output (e.g. empty EOG or music loop)
+    # erase non-exempt speech/collapse evidence from the initial pass.
+    preserved_initial_loss = used_enhanced_retry and len(segments) == 0 and not initial_exempt_non_speech
+    if preserved_initial_loss:
+        loop_hit = loop_hit or initial_loop_hit
+        trunc_hit = trunc_hit or (initial_trunc_hit and not loop_hit)
+        exempt_non_speech_leaf = False
+    else:
+        exempt_non_speech_leaf = (
+            bool(loop_hit)
+            and not bool(trunc_hit)
+            and len(segments) == 0
+            and is_high_confidence_non_speech_loop(raw_text)
+        )
     degraded_ranges: list[dict[str, Any]] = []
-    if loop_hit or trunc_hit:
+    if (loop_hit or trunc_hit) and not exempt_non_speech_leaf:
         degraded_ranges.append(
             {
                 "start": 0.0,
@@ -1643,6 +1895,9 @@ def run_worker_stdio_loop() -> int:
                         kv_unified=bool(req.get("kv_unified", False)),
                         auto_fallback_parallel=bool(req.get("auto_fallback_parallel", False)),
                         gpu_device_index=int(req.get("gpu_index", 0)),
+                        gpu_device_name=str(req.get("gpu_device_name", "")),
+                        expected_gpu_name=str(req.get("expected_gpu_name", "")),
+                        expected_gpu_total_mb=int(req.get("expected_gpu_total_mb", 0) or 0),
                         backend=str(req.get("backend", "")),
                         allow_non_amd_vulkan=bool(req.get("allow_non_amd_vulkan", False)),
                     )
@@ -1944,6 +2199,9 @@ def run_trial_load_cli(
     mmproj_path: Path,
     *,
     gpu_index: int = 0,
+    gpu_device_name: str = "",
+    expected_gpu_name: str = "",
+    expected_gpu_total_mb: int = 0,
     backend: str = "",
     allow_non_amd_vulkan: bool = False,
 ) -> int:
@@ -1957,6 +2215,9 @@ def run_trial_load_cli(
             model_path=model_path,
             mmproj_path=mmproj_path,
             gpu_device_index=int(gpu_index),
+            gpu_device_name=str(gpu_device_name or ""),
+            expected_gpu_name=str(expected_gpu_name or ""),
+            expected_gpu_total_mb=max(0, int(expected_gpu_total_mb or 0)),
             backend=backend,
             allow_non_amd_vulkan=allow_non_amd_vulkan,
         )
@@ -1989,6 +2250,8 @@ def _parse_trial_load_flags(extra_args: list[str]) -> tuple[int, str, bool]:
             except ValueError:
                 gpu_index = 0
             i += 2
+        elif arg in ("--gpu-device-name", "--expected-gpu-name", "--expected-gpu-vram-mb") and i + 1 < len(extra_args):
+            i += 2
         elif arg == "--backend" and i + 1 < len(extra_args):
             backend = str(extra_args[i + 1]).strip().lower()
             i += 2
@@ -1997,17 +2260,45 @@ def _parse_trial_load_flags(extra_args: list[str]) -> tuple[int, str, bool]:
     return (gpu_index, backend, allow_non_amd)
 
 
+def _parse_trial_load_device_identity(extra_args: list[str]) -> tuple[str, str, int]:
+    gpu_device_name = ""
+    expected_name = ""
+    expected_vram = 0
+    i = 0
+    while i < len(extra_args):
+        arg = extra_args[i]
+        if arg == "--gpu-device-name" and i + 1 < len(extra_args):
+            gpu_device_name = str(extra_args[i + 1]).strip()
+            i += 2
+        elif arg == "--expected-gpu-name" and i + 1 < len(extra_args):
+            expected_name = str(extra_args[i + 1]).strip()
+            i += 2
+        elif arg == "--expected-gpu-vram-mb" and i + 1 < len(extra_args):
+            try:
+                expected_vram = max(0, int(extra_args[i + 1]))
+            except ValueError:
+                expected_vram = 0
+            i += 2
+        else:
+            i += 1
+    return (gpu_device_name, expected_name, expected_vram)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--probe-devices":
         raise SystemExit(run_device_probe_cli(Path(sys.argv[2])))
     if len(sys.argv) >= 5 and sys.argv[1] == "--trial-load":
         _gpu_idx, _backend, _allow_non_amd = _parse_trial_load_flags(sys.argv[5:])
+        _gpu_dev_name, _exp_name, _exp_vram = _parse_trial_load_device_identity(sys.argv[5:])
         raise SystemExit(
             run_trial_load_cli(
                 Path(sys.argv[2]),
                 Path(sys.argv[3]),
                 Path(sys.argv[4]),
                 gpu_index=_gpu_idx,
+                gpu_device_name=_gpu_dev_name,
+                expected_gpu_name=_exp_name,
+                expected_gpu_total_mb=_exp_vram,
                 backend=_backend,
                 allow_non_amd_vulkan=_allow_non_amd,
             )

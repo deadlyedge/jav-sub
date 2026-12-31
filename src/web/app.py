@@ -802,7 +802,8 @@ def create_app(
         vpath = Path(job["video_path"])
         if str(job.get("job_kind") or "") == "srt" or vpath.suffix.lower() in SUBTITLE_EXTENSIONS:
             raise HTTPException(400, "纯字幕翻译任务没有关联的视频文件可播放")
-        spath = Path(job["output_path"])
+        no_exported_srt = job.get("status") == "done" and job.get("subtitle_cue_count") == 0
+        spath = None if no_exported_srt else Path(job["output_path"])
         try:
             await asyncio.to_thread(open_video_with_subtitle, vpath, spath)
         except FileNotFoundError as exc:
@@ -814,11 +815,12 @@ def create_app(
         job, _, _, _ = rt().store.get_job(body.job_id)
         if job is None:
             raise HTTPException(404, "找不到对应任务")
-        spath = Path(job["output_path"])
+        no_exported_srt = job.get("status") == "done" and job.get("subtitle_cue_count") == 0
+        spath = None if no_exported_srt else Path(job["output_path"])
         vpath = Path(job["video_path"])
 
         def _resolve_and_reveal() -> None:
-            target = spath if spath.exists() else vpath
+            target = spath if (spath is not None and spath.exists()) else vpath
             reveal_in_folder(target)
 
         try:

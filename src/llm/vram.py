@@ -9,9 +9,9 @@ from pathlib import Path
 from core.errors import FatalCudaError
 from core.gpu import (
     GpuDeviceInfo,
+    GpuTarget,
     probe_gpus,
-    resolve_gpu_backend_preference,
-    supports_cuda13,
+    require_cuda_gpu,
 )
 from core.settings import ConfigSnapshot
 
@@ -51,6 +51,7 @@ class LlamaVramPlan:
     total_ctx: int
     estimated_vram_mib: float
     gpu_index: int = 0
+    runtime_name: str = ""
 
 
 _SCALAR_SIZES: dict[int, str] = {
@@ -146,6 +147,8 @@ def plan_llama_vram(
     snapshot: ConfigSnapshot,
     *,
     device: GpuDeviceInfo | None = None,
+    gpu_index: int = 0,
+    gpu_target: GpuTarget | None = None,
 ) -> LlamaVramPlan:
     geom = inspect_gguf_geometry(gguf_path)
     cfg_ctx = snapshot.get("LOCAL_TRANSLATION_CTX_SIZE", "auto")
@@ -155,22 +158,19 @@ def plan_llama_vram(
     if device is not None:
         gpu = device
     else:
-        gpus = probe_gpus(snapshot)
-        if not gpus:
-            raise FatalCudaError(
-                "未检测到可用的 NVIDIA (CUDA) 或 AMD / Intel (Vulkan) 独立显卡，无法启动本地翻译服务。"
-            )
-        gpu = gpus[0]
-        if (
-            resolve_gpu_backend_preference(snapshot) == "cuda"
-            and gpu.backend == "cuda"
-            and not supports_cuda13(gpu)
-        ):
-            cap_label = gpu.compute_cap or "未知"
-            raise FatalCudaError(
-                f"显卡 {gpu.name}（计算能力 {cap_label}）不支持 CUDA 13；"
-                "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
-            )
+        gpu = require_cuda_gpu(
+            gpu_index=int(gpu_index),
+            gpu_target=gpu_target,
+            min_physical_vram_mb=0,
+            snapshot=snapshot,
+            gpus=probe_gpus(snapshot),
+        )
+
+    eff_runtime_name = (
+        str(gpu.runtime_name).strip()
+        or (str(gpu_target.runtime_name).strip() if gpu_target is not None else "")
+        or (f"CUDA{int(gpu.index)}" if gpu.backend == "cuda" else "")
+    )
 
     if isinstance(cfg_ctx, int) and isinstance(cfg_par, int):
         est = estimate_vram_mib(geom, cfg_par, cfg_ctx)
@@ -180,6 +180,7 @@ def plan_llama_vram(
             total_ctx=cfg_ctx * cfg_par,
             estimated_vram_mib=est,
             gpu_index=int(gpu.index),
+            runtime_name=eff_runtime_name,
         )
 
     ctx_s = (
@@ -219,4 +220,5 @@ def plan_llama_vram(
         total_ctx=par * ctx_s,
         estimated_vram_mib=needed,
         gpu_index=int(gpu.index),
+        runtime_name=eff_runtime_name,
     )

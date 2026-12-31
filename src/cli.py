@@ -25,8 +25,12 @@ from core.errors import (
 from core.events import EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
-    resolve_gpu_backend_preference,
-    supports_cuda13,
+    GpuPoolCoordinator,
+    GpuTarget,
+    SlotFileLockGuard,
+    WorkspaceGpuLock,
+    build_gpu_inventory,
+    resolve_gpu_worker_limit,
 )
 from core.hub import (
     build_sync_http_client,
@@ -61,6 +65,7 @@ from core.model_updater import (
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, read_app_version
 from core.settings import (
     SPEC_BY_KEY,
+    VALID_ASR_DEGRADED_TOLERANCES,
     VALID_GPU_BACKENDS,
     VALID_PROXY_PROTOCOLS,
     VALID_SUBTITLE_MODES,
@@ -90,11 +95,17 @@ from core.store import (
     plan_batch_outputs,
 )
 from llm.transport import fetch_available_models
+from pipeline.dispatcher import (
+    DispatchSlot,
+    JobDispatcher,
+    finalize_unhandled_claimed_job,
+    safe_release_foreground,
+)
 from pipeline.prefetch import AudioScheduler, PrefetchCandidate
 from pipeline.publisher import (
     build_job_subtitles_payload,
+    extract_source_cues_from_archive,
     reexport_from_generation,
-    verify_generation_dir,
 )
 from pipeline.runner import PipelineRunner
 
@@ -194,6 +205,14 @@ def _parse_set_pairs(pairs: list[str]) -> dict[str, str]:
                 raise _CliUsageError(
                     "INVALID_ARGS",
                     f"无效的 GPU_BACKEND {raw_val!r}，允许取值：{', '.join(VALID_GPU_BACKENDS)}",
+                )
+        elif key == "ASR_DEGRADED_TOLERANCE":
+            raw_val = val
+            val = val.lower()
+            if val not in VALID_ASR_DEGRADED_TOLERANCES:
+                raise _CliUsageError(
+                    "INVALID_ARGS",
+                    f"无效的 ASR_DEGRADED_TOLERANCE {raw_val!r}，允许取值：{', '.join(VALID_ASR_DEGRADED_TOLERANCES)}",
                 )
         updates[key] = val
     return updates
@@ -720,25 +739,20 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
         (snap.raw("LOCAL_TRANSLATION_GGUF_PATH"),),
     )
 
-    pref = resolve_gpu_backend_preference(snap)
     min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
     min_vram = max(min_asr, 8000 if snap.translation_backend == "llamacpp" else min_asr)
+    inventory = build_gpu_inventory(snap, min_physical_vram_mb=min_asr, gpus=gpus)
     gpu_warning = ""
-    if not gpus:
+    if not inventory.detected:
         gpu_ok = False
-    elif pref == "cuda" and gpus[0].backend == "cuda" and not supports_cuda13(gpus[0]):
+    elif inventory.primary is None:
         gpu_ok = False
-        cap_label = gpus[0].compute_cap or "未知"
-        gpu_warning = (
-            f"显卡 {gpus[0].name}（计算能力 {cap_label}）不支持 CUDA 13；"
-            "请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。"
-        )
-    elif gpus[0].total_mb < min_asr:
-        gpu_ok = False
-        gpu_warning = f"显卡 {gpus[0].name} ({gpus[0].total_mb} MB) 低于最低显存要求 ({min_asr} MB，需 ≥ 8 GB 显存)。"
+        gpu_warning = inventory.ineligible_reason
     else:
         gpu_ok = True
-    active_backend = gpus[0].backend if gpus else spec.backend
+    active_backend = inventory.backend or spec.backend
+    eligible_gpu_count = len(inventory.eligible)
+    parallel_gpu_workers = resolve_gpu_worker_limit(eligible_gpu_count, snap) if eligible_gpu_count > 0 else 0
 
     return {
         "ok": bool(ffmpeg_ok and ffprobe_ok and gpu_ok and not settings.file_error),
@@ -748,6 +762,8 @@ def build_doctor_report(paths: WorkspacePaths, settings: SettingsManager) -> dic
             "ok": gpu_ok,
             "backend": active_backend,
             "recommended_vram_mb": min_vram,
+            "eligible_count": eligible_gpu_count,
+            "parallel_gpu_workers": parallel_gpu_workers,
             "warning": gpu_warning,
             "devices": [
                 {
@@ -857,6 +873,14 @@ def _handle_doctor(ws: WorkspacePaths, settings: SettingsManager, args: argparse
             else:
                 gpu_label = "NVIDIA GPU       "
             print(f"  {gpu_label}: {d0['name']} ({d0['total_mb']} MiB, 空闲 {d0['free_mb']} MiB)")
+            for extra_i, d_extra in enumerate(devs[1:], start=2):
+                print(
+                    f"  GPU #{extra_i:<12}: {d_extra['name']} "
+                    f"({d_extra['total_mb']} MiB, 空闲 {d_extra['free_mb']} MiB)"
+                )
+            par_gpus = int(report["cuda"].get("parallel_gpu_workers") or 0)
+            if par_gpus >= 2:
+                print(f"  多卡并行调度     : {par_gpus} 卡并行（统一 FIFO 队列，单卡独立任务）")
             if report["cuda"].get("warning"):
                 print(f"  [WARN] GPU       : {report['cuda']['warning']}")
         else:
@@ -1351,6 +1375,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     "INVALID_OUTPUT_PATH",
                     "OUTPUT_CONFLICT",
                     "CORRUPT_GENERATION",
+                    "EMPTY_ARCHIVE",
                     "NO_TRANSLATION_IN_ARCHIVE",
                     "MUX_UNSUPPORTED_SOURCE",
                     "SOURCE_VIDEO_MISSING",
@@ -1583,6 +1608,7 @@ def _handle_jobs(ws: WorkspacePaths, settings: SettingsManager, args: argparse.N
                     "INVALID_MODE",
                     "INVALID_OUTPUT_PATH",
                     "CORRUPT_GENERATION",
+                    "EMPTY_ARCHIVE",
                     "NO_TRANSLATION_IN_ARCHIVE",
                     "TARGET_EXISTS",
                 )
@@ -1638,10 +1664,20 @@ def _plan_retranslate_request(
         return (None, None, rc)
     gen_dir_str = str(src_job.get("generation_dir") or "").strip()
     gen_dir = Path(gen_dir_str) if gen_dir_str else None
-    if gen_dir is None or verify_generation_dir(gen_dir) is None:
+    if gen_dir is None:
         rc = _emit_error(
             "源任务内部归档已被清理或校验失败，无法重新翻译。",
             code="CORRUPT_GENERATION",
+            json_output=args.json_output,
+            stream=stream,
+        )
+        return (None, None, rc)
+    try:
+        extract_source_cues_from_archive(gen_dir)
+    except AppError as exc:
+        rc = _emit_error(
+            exc.user_message,
+            code=exc.code,
             json_output=args.json_output,
             stream=stream,
         )
@@ -2447,14 +2483,20 @@ def _run_cli_session(
     direct_claimer: Any = None,
 ) -> int:
     bus = EventBus()
+    emit_lock = threading.Lock()
     if json_output:
-        bus.subscribe_sync(
-            lambda ev: print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
-        )
+        def _emit_ev(ev: Any) -> None:
+            with emit_lock:
+                print(json.dumps(ev.to_dict(), ensure_ascii=False), flush=True)
+
+        bus.subscribe_sync(_emit_ev)
     else:
-        bus.subscribe_sync(
-            lambda ev: print(ev.message, flush=True) if ev.kind == "log" and ev.message else None
-        )
+        def _emit_log(ev: Any) -> None:
+            if ev.kind == "log" and ev.message:
+                with emit_lock:
+                    print(ev.message, flush=True)
+
+        bus.subscribe_sync(_emit_log)
 
     instance_lock = WorkspaceInstanceLock(ws)
     try:
@@ -2462,7 +2504,7 @@ def _run_cli_session(
     except RuntimeError as exc:
         return _emit_error(str(exc), code="WORKSPACE_BUSY", json_output=json_output, stream=True)
     store: JobStore | None = None
-    runner: PipelineRunner | None = None
+    runners: list[PipelineRunner] = []
     prefetch: AudioScheduler | None = None
     prev_sigint = signal.getsignal(signal.SIGINT)
 
@@ -2483,16 +2525,34 @@ def _run_cli_session(
 
         indexed_reqs = [(f"cli-{idx}", req) for idx, req in enumerate(reqs)]
         next_req_idx = [0]
+        fifo_lock = threading.Lock()
         eff_session_snap = settings.current().with_overrides(**(snapshot_overrides or {}))
 
-        if len(indexed_reqs) >= 2 and eff_session_snap.audio_prefetch_concurrency != 0:
+        gpu_inventory = build_gpu_inventory(eff_session_snap)
+        eligible_targets = gpu_inventory.worker_targets(8)
+        total_work = len(claimed_jobs) + len(indexed_reqs)
+        max_allowed_workers = resolve_gpu_worker_limit(len(eligible_targets), eff_session_snap)
+        worker_count = (
+            min(total_work, max_allowed_workers)
+            if total_work >= 2 and len(eligible_targets) >= 2
+            else 1
+        )
+        slot_targets: list[GpuTarget | None] = (
+            list(eligible_targets[:max_allowed_workers])
+            if eligible_targets
+            else [None]
+        )
+
+        use_bg_prefetch = len(indexed_reqs) >= 2 and eff_session_snap.audio_prefetch_concurrency != 0
+        if use_bg_prefetch or worker_count >= 2:
             _CLI_PREFETCH_WINDOW = 16
 
             def _cli_candidates() -> list[PrefetchCandidate]:
                 base_snap = settings.current()
                 snap_cache: dict[tuple[str, str, int], ConfigSnapshot] = {}
                 cands: list[PrefetchCandidate] = []
-                start = next_req_idx[0]
+                with fifo_lock:
+                    start = next_req_idx[0]
                 for pf_key, r in indexed_reqs[start : start + _CLI_PREFETCH_WINDOW]:
                     cache_key = (str(r.backend), str(r.target_lang), int(r.max_workers))
                     job_snap = snap_cache.get(cache_key)
@@ -2520,71 +2580,195 @@ def _run_cli_session(
             prefetch = AudioScheduler(
                 ws,
                 event_bus=bus,
-                candidate_provider=_cli_candidates,
+                candidate_provider=_cli_candidates if use_bg_prefetch else None,
             )
 
-        runner = PipelineRunner(ws, settings, store, event_bus=bus, prefetch_manager=prefetch)
+        gpu_pool = GpuPoolCoordinator(slot_count=len(slot_targets))
+        ws_gpu_lock = WorkspaceGpuLock(ws)
+
+        def _has_peers() -> bool:
+            return instance_lock.active_peer_count() > 0
+
+        dispatch_slots: list[DispatchSlot] = []
+        for slot_idx, target in enumerate(slot_targets):
+            probe_idx = target.probe_index if target is not None else 0
+            gpu_lbl = (
+                f"GPU #{slot_idx + 1} ({target.name})"
+                if (target is not None and worker_count > 1)
+                else ""
+            )
+            slot_lock = SlotFileLockGuard(ws_gpu_lock, target, fallback_slot=slot_idx)
+            runner = PipelineRunner(
+                ws,
+                settings,
+                store,
+                gpu=gpu_pool.slot(slot_idx),
+                event_bus=bus,
+                prefetch_manager=prefetch,
+                gpu_index=probe_idx,
+                gpu_target=target,
+                gpu_label=gpu_lbl,
+                slot_lock=slot_lock,
+                has_peers_fn=_has_peers,
+            )
+            runners.append(runner)
+            dispatch_slots.append(
+                DispatchSlot(
+                    slot_index=slot_idx,
+                    runner=runner,
+                    target=target,
+                    lock_guard=slot_lock,
+                )
+            )
         cancel_ev = threading.Event()
+        stop_dispatch_ev = threading.Event()
 
         def _on_sigint(*_a: Any) -> None:
             cancel_ev.set()
+            stop_dispatch_ev.set()
             if prefetch is not None:
                 prefetch.signal_cancel()
 
         signal.signal(signal.SIGINT, _on_sigint)
         results = list(pre_skipped)
+        results_lock = threading.Lock()
+        conflict_err: list[str] = []
+        unhandled_err: list[str] = []
 
-        def _execute_claimed(claimed: dict[str, Any], *, prefetch_key: str | None = None) -> bool:
+        work_items: list[tuple[str, Any, str | None, int]] = [
+            ("claimed", c, None, -1) for c in claimed_jobs
+        ] + [
+            ("req", req, pf_key, idx) for idx, (pf_key, req) in enumerate(indexed_reqs)
+        ]
+        cursor = [0]
+
+        def _cli_has_pending() -> bool:
+            with fifo_lock:
+                return cursor[0] < len(work_items)
+
+        def _cli_claim_next(_slot: DispatchSlot) -> tuple[str, dict[str, Any], str | None] | None:
+            with fifo_lock:
+                if cancel_ev.is_set() or stop_dispatch_ev.is_set() or cursor[0] >= len(work_items):
+                    return None
+                kind, item_obj, pf_key, req_idx = work_items[cursor[0]]
+                cursor[0] += 1
+                if kind == "req":
+                    next_req_idx[0] = max(next_req_idx[0], req_idx + 1)
+            if kind == "claimed":
+                return ("claimed", item_obj, None)
+            req = item_obj
+            try:
+                claimed = store.submit_and_start(req)
+            except OutputConflictError as exc:
+                msg = (
+                    f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
+                    "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
+                )
+                with fifo_lock:
+                    conflict_err.append(msg)
+                cancel_ev.set()
+                stop_dispatch_ev.set()
+                raise
+            try:
+                if prefetch is not None and pf_key is not None:
+                    prefetch.claim_foreground(
+                        pf_key,
+                        needs_audio=(str(req.job_kind or "video") == "video"),
+                    )
+            except BaseException as exc:
+                safe_release_foreground(prefetch, pf_key)
+                finalize_unhandled_claimed_job(store, bus, claimed, exc)
+                raise
+            return ("req", claimed, pf_key)
+
+        def _cli_on_claim_error(_slot: DispatchSlot, exc: BaseException) -> None:
             nonlocal exit_code
+            if isinstance(exc, OutputConflictError):
+                return
+            msg = f"提交或领取任务失败：{redact_sensitive_text(str(exc)) or type(exc).__name__}"
+            with results_lock:
+                unhandled_err.append(msg)
+                if exit_code == 0:
+                    exit_code = 1
+            cancel_ev.set()
+            stop_dispatch_ev.set()
+
+        def _cli_execute_item(
+            slot: DispatchSlot,
+            work: tuple[str, dict[str, Any], str | None],
+        ) -> Any:
+            _kind, claimed, pf_key = work
             exec_kw: dict[str, Any] = {
                 "cancel_event": cancel_ev,
                 "claimed_job": claimed,
             }
             if snapshot_overrides:
                 exec_kw["snapshot_overrides"] = snapshot_overrides
-            if prefetch_key is not None:
-                exec_kw["prefetch_key"] = prefetch_key
-            res = runner.execute_job(str(claimed["job_id"]), **exec_kw)
+            if prefetch is not None and pf_key is not None:
+                exec_kw["prefetch_key"] = pf_key
+            return slot.runner.execute_job(str(claimed["job_id"]), **exec_kw)
+
+        def _cli_on_item_done(
+            _slot: DispatchSlot,
+            work: tuple[str, dict[str, Any], str | None],
+            res: Any,
+            exc: BaseException | None,
+        ) -> None:
+            nonlocal exit_code
+            kind, claimed, pf_key = work
+            if kind == "req":
+                safe_release_foreground(prefetch, pf_key)
+            if exc is not None:
+                finalize_unhandled_claimed_job(store, bus, claimed, exc)
+                label = Path(str(claimed.get("video_path") or "")).name or str(claimed.get("job_id") or "")
+                msg = f"[{label}] 执行发生未预期异常：{redact_sensitive_text(str(exc)) or type(exc).__name__}"
+                with results_lock:
+                    unhandled_err.append(msg)
+                    if exit_code == 0:
+                        exit_code = 1
+                cancel_ev.set()
+                stop_dispatch_ev.set()
+                return
             if res is not None:
-                results.append(res.__dict__)
-                if res.status == "cancelled":
-                    exit_code = 130
-                    return False
-                if res.status != "done":
-                    exit_code = 4
-            return True
+                with results_lock:
+                    results.append(res.__dict__)
+                    if res.status == "cancelled":
+                        exit_code = 130
+                        stop_dispatch_ev.set()
+                    elif res.status != "done" and exit_code == 0:
+                        exit_code = 4
 
-        for claimed in claimed_jobs:
-            if cancel_ev.is_set():
-                exit_code = 130
-                break
-            if not _execute_claimed(claimed):
-                break
+        def _cli_on_slot_isolated(slot: DispatchSlot, reason: str) -> None:
+            msg = f"[WARN] {slot.label} 发生硬件异常，已自动隔离该设备，其余显卡将继续处理：{reason}"
+            if not json_output:
+                with emit_lock:
+                    print(msg, flush=True)
 
-        for idx, (pf_key, req) in enumerate(indexed_reqs):
-            if prefetch is not None:
-                prefetch.claim_foreground(
-                    pf_key,
-                    needs_audio=(str(req.job_kind or "video") == "video"),
-                )
-            try:
-                next_req_idx[0] = idx + 1
-                if cancel_ev.is_set():
-                    exit_code = 130
-                    break
-                try:
-                    claimed = store.submit_and_start(req)
-                except OutputConflictError as exc:
-                    msg = (
-                        f"[{req.video_path.name}] 与队列中未结束任务输出路径冲突：{exc.output_path}。"
-                        "请先等待/取消对应任务，或改用 --on-exists rename / skip。"
-                    )
-                    return _emit_error(msg, code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
-                if not _execute_claimed(claimed, prefetch_key=pf_key if prefetch is not None else None):
-                    break
-            finally:
-                if prefetch is not None:
-                    prefetch.release_foreground(pf_key)
+        dispatcher = JobDispatcher(
+            dispatch_slots,
+            get_worker_limit=lambda: worker_count,
+            has_pending=_cli_has_pending,
+            claim_next=_cli_claim_next,
+            execute_item=_cli_execute_item,
+            on_item_done=_cli_on_item_done,
+            on_claim_error=_cli_on_claim_error,
+            on_slot_isolated=_cli_on_slot_isolated,
+            has_peers=_has_peers,
+            should_stop=lambda: cancel_ev.is_set() or stop_dispatch_ev.is_set(),
+            stop_when_idle=True,
+            idle_poll_s=0.2,
+            lock_retry_s=0.2,
+            thread_name="cli-dispatcher",
+        )
+        dispatcher.run_blocking()
+
+        if conflict_err:
+            return _emit_error(conflict_err[0], code="OUTPUT_CONFLICT", json_output=json_output, stream=True)
+        if unhandled_err:
+            return _emit_error(unhandled_err[0], code="CLI_EXECUTION_ERROR", json_output=json_output, stream=True, exit_code=max(1, exit_code))
+        if cancel_ev.is_set() and exit_code == 0:
+            exit_code = 130
+
         if json_output:
             _emit_json({"kind": "summary", "ok": exit_code == 0, "results": results}, stream=True)
     finally:
@@ -2593,8 +2777,8 @@ def _run_cli_session(
         can_sweep = False
         if prefetch is not None:
             prefetch.shutdown()
-        if runner is not None:
-            runner.shutdown()
+        for slot_runner in runners:
+            slot_runner.shutdown()
         if store is not None:
             try:
                 failed_ids = store.failed_job_ids()

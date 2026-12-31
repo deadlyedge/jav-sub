@@ -62,7 +62,7 @@ https://developer.microsoft.com/en-us/microsoft-edge/webview2/
   jav-sub-cli.cmd --yes                           自动确认交互提示
   jav-sub-cli.cmd --reinstall                     重新安装 .venv 运行环境
   jav-sub-cli.cmd --install-only                  仅完成安装/自检/升级后退出
-  jav-sub-cli.cmd run sample-a.mp4 --json         无头命令行生成字幕并输出 JSONL 进度（批量支持 --set AUDIO_PREFETCH_CONCURRENCY=auto|0..3）
+  jav-sub-cli.cmd run sample-a.mp4 --json         无头命令行生成字幕并输出 JSONL（支持 --set AUDIO_PREFETCH_CONCURRENCY / GPU_MAX_WORKERS / ASR_DEGRADED_TOLERANCE）
   jav-sub-cli.cmd jobs list --json                查看任务（另支持 show/subtitles/reexport/mux/retranslate/retry/delete）
   jav-sub-cli.cmd models status --json            查看模型状态（另支持 prepare/list-api/check/update）
   jav-sub-cli.cmd models prepare --runtime-only   仅准备并自检本地推理运行库（不下载模型）

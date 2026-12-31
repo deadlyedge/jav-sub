@@ -301,20 +301,25 @@ def prepare_mux_tracks_from_generation(
     try:
         stage_dir.mkdir(parents=True, exist_ok=True)
         if mode == "dual":
-            tr_srt, _tr_n, eff_target_lang, eff_source_lang = render_srt_from_generation(
+            tr_srt, tr_n, eff_target_lang, eff_source_lang = render_srt_from_generation(
                 gen_dir,
                 mode="zh",
                 target_lang=target_lang,
                 strip_punctuation=strip_punctuation,
                 source_lang=source_lang,
             )
-            orig_srt, _orig_n, _tl2, eff_source_lang = render_srt_from_generation(
+            orig_srt, orig_n, _tl2, eff_source_lang = render_srt_from_generation(
                 gen_dir,
                 mode="ja_only",
                 target_lang=eff_target_lang,
                 strip_punctuation=strip_punctuation,
                 source_lang=eff_source_lang,
             )
+            if tr_n <= 0 or orig_n <= 0:
+                raise AppError(
+                    "EMPTY_ARCHIVE",
+                    "该任务归档中没有可封装的有效字幕（共 0 条），无法封装 MKV。",
+                )
             tr_iso, tr_title = resolve_target_track_metadata(eff_target_lang)
             src_iso, src_title = resolve_source_track_metadata(eff_source_lang)
 
@@ -325,13 +330,18 @@ def prepare_mux_tracks_from_generation(
             tracks.append(MuxSubtitleTrack(path=tr_path, language=tr_iso, title=tr_title, default=True))
             tracks.append(MuxSubtitleTrack(path=orig_path, language=src_iso, title=src_title, default=False))
         else:
-            srt_text, _cnt, eff_target_lang, eff_source_lang = render_srt_from_generation(
+            srt_text, cue_cnt, eff_target_lang, eff_source_lang = render_srt_from_generation(
                 gen_dir,
                 mode=mode,
                 target_lang=target_lang,
                 strip_punctuation=strip_punctuation,
                 source_lang=source_lang,
             )
+            if cue_cnt <= 0:
+                raise AppError(
+                    "EMPTY_ARCHIVE",
+                    "该任务归档中没有可封装的有效字幕（共 0 条），无法封装 MKV。",
+                )
             if mode == "ja_only":
                 iso, title = resolve_source_track_metadata(eff_source_lang)
             elif mode == "bilingual":

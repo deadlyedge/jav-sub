@@ -957,6 +957,7 @@ class JobStore:
         output_srt_path: str = "",
         error_code: str = "",
         error_message: str = "",
+        only_if_active: bool = False,
     ) -> dict[str, Any] | None:
         with self._tx():
             row = self._conn.execute(
@@ -964,8 +965,11 @@ class JobStore:
             ).fetchone()
             if row is None or row["run_id"] != run_id:
                 return None
-            # Single-job cancel always wins over an in-flight pause stop.
-            if status == "paused" and str(row["status"]) == "cancelling":
+            cur_status = str(row["status"])
+            if only_if_active and cur_status not in ("running", "cancelling"):
+                return None
+            # Single-job cancel always wins over an in-flight pause stop (or fallback crash fail).
+            if cur_status == "cancelling" and (status == "paused" or (only_if_active and status == "failed")):
                 status = "cancelled"
                 error_code = "CANCELLED"
                 error_message = "任务已取消"
@@ -981,7 +985,8 @@ class JobStore:
                     next_order = min(next_order, int(min_row["m"]) - 1)
             resolved_out = str(Path(output_srt_path).expanduser().resolve()) if str(output_srt_path or "").strip() else ""
             resolved_out_norm = resolved_out.lower() if resolved_out else ""
-            self._conn.execute(
+            active_clause = " AND status IN ('running', 'cancelling')" if only_if_active else ""
+            cur = self._conn.execute(
                 "UPDATE jobs SET status = ?, stage = ?, stage_label = ?, progress_pct = ?, "
                 "queue_order = ?, "
                 "subtitle_cue_count = COALESCE(?, subtitle_cue_count), "
@@ -991,7 +996,7 @@ class JobStore:
                 "output_srt_norm = CASE WHEN ? != '' THEN ? ELSE output_srt_norm END, "
                 "explicit_output_srt = CASE WHEN ? != '' THEN ? ELSE explicit_output_srt END, "
                 "error_code = ?, error_message = ?, updated_at = ?, revision = ? "
-                "WHERE job_id = ? AND run_id = ?",
+                f"WHERE job_id = ? AND run_id = ?{active_clause}",
                 (
                     status,
                     status,
@@ -1016,6 +1021,8 @@ class JobStore:
                     run_id,
                 ),
             )
+            if only_if_active and cur.rowcount == 0:
+                return None
             return self._fetch_job_dict(job_id)
 
     def mark_export_recovered(
@@ -1233,11 +1240,12 @@ class JobStore:
             (
                 archive_available,
                 archive_has_translation,
+                archive_has_source,
                 asr_degraded_count,
                 asr_degraded_empty_count,
             ) = peek_generation_archive(gen_dir)
         else:
-            archive_available, archive_has_translation = (False, False)
+            archive_available, archive_has_translation, archive_has_source = (False, False, False)
             asr_degraded_count, asr_degraded_empty_count = (0, 0)
         return {
             "id": str(row["job_id"]),
@@ -1265,6 +1273,7 @@ class JobStore:
             "generation_id": generation_id,
             "archive_available": archive_available,
             "archive_has_translation": archive_has_translation,
+            "archive_has_source": archive_has_source,
             "asr_degraded_count": asr_degraded_count,
             "asr_degraded_empty_count": asr_degraded_empty_count,
             "job_kind": str(row["job_kind"] or "video"),

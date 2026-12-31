@@ -1558,8 +1558,9 @@ def test_hub_vulkan_runtime_selection_legacy_cuda_compat_and_install(
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
         timeout_s: float = 120.0,
+        **_extra: object,
     ) -> None:
-        del gpu_index, backend, timeout_s
+        del gpu_index, backend, timeout_s, _extra
         seen_trial_flags.append(bool(allow_non_amd_vulkan))
 
     monkeypatch.setattr(mu_mod, "trial_load_asr_model_subprocess", _fake_subproc_trial)
@@ -3020,13 +3021,15 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
         assert got_uv.read_bytes() == b"FAKE-UV-0.14.0"
         assert bootstrap.PYPI_UV_JSON_URL in case_urls
 
-    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and installs via Tsinghua.
+    # `sync_environment(..., cn_mirror=True)` exports locked hashes, tries NJU -> npmmirror, and falls back
+    # Tsinghua -> Tencent -> official PyPI when CN PyPI mirrors fail.
     sync_dir = tmp_path / "boot_sync_cn"
     sync_dir.mkdir(parents=True)
     (sync_dir / "pyproject.toml").write_text('[project]\nname = "jav-sub"\nversion = "1.1.16"\n', encoding="utf-8")
     (sync_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     seen_sync_calls: list[tuple[list[str], str]] = []
     venv_attempts = [0]
+    pip_attempts = [0]
 
     class _RunRes:
         def __init__(self, rc: int) -> None:
@@ -3047,6 +3050,11 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
             py.parent.mkdir(parents=True, exist_ok=True)
             py.write_bytes(b"py")
             return _RunRes(0)
+        if len(cmd) >= 3 and cmd[1:3] == ["pip", "install"]:
+            pip_attempts[0] += 1
+            if pip_attempts[0] <= 2:
+                return _RunRes(1)  # Simulate Tsinghua + Tencent failure -> falls back to official PyPI
+            return _RunRes(0)
         return _RunRes(0)
 
     monkeypatch.setattr(bootstrap, "find_or_bootstrap_uv", lambda *_a, **_kw: Path("uv.exe"))
@@ -3056,10 +3064,13 @@ def test_cn_mirror_hf_endpoint_precedence_range_resume_modelscope_and_bootstrap(
     assert seen_sync_calls[0][0][1:5] == ["export", "--frozen", "--no-dev", "--no-emit-project"]
     assert seen_sync_calls[1][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[0]
     assert seen_sync_calls[2][1] == bootstrap.CN_PYTHON_INSTALL_MIRRORS[1]
-    pip_cmd = seen_sync_calls[3][0]
-    assert "--require-hashes" in pip_cmd
-    assert bootstrap.CN_PYPI_SIMPLE_URL in pip_cmd
-    assert "--no-cache" in pip_cmd
+    pip_cmd_tsinghua = seen_sync_calls[3][0]
+    pip_cmd_tencent = seen_sync_calls[4][0]
+    pip_cmd_official = seen_sync_calls[5][0]
+    assert "--require-hashes" in pip_cmd_tsinghua and bootstrap.CN_PYPI_SIMPLE_MIRRORS[0] in pip_cmd_tsinghua
+    assert "--no-cache" in pip_cmd_tsinghua
+    assert "--require-hashes" in pip_cmd_tencent and bootstrap.CN_PYPI_SIMPLE_MIRRORS[1] in pip_cmd_tencent
+    assert "--require-hashes" in pip_cmd_official and "--default-index" not in pip_cmd_official
 
     # 5. Offline hint appears on llama.cpp runtime download failure.
     with pytest.raises(AppError) as rt_err:

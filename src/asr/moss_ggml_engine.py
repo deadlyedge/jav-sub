@@ -26,7 +26,11 @@ import numpy as np
 
 from asr.moss_mel import WHISPER_N_SAMPLES, compute_audio_token_length, extract_moss_mel_chunks
 from asr.moss_spec import detect_moss_repetition_loop, detect_token_cycle
-from core.gpu import GGML_BACKEND_DEVICE_TYPE_GPU, select_ggml_discrete_devices
+from core.gpu import (
+    GGML_BACKEND_DEVICE_TYPE_GPU,
+    select_ggml_discrete_devices,
+    validate_vulkan_device_identity,
+)
 from core.hub import (
     PINNED_LLAMACPP_ABI_TAG,
     PINNED_LLAMACPP_VERSION,
@@ -591,6 +595,9 @@ class MossAudioEncoderGgml:
         mmproj_path: Path,
         gpu_device_index: int = 0,
         *,
+        gpu_device_name: str = "",
+        expected_gpu_name: str = "",
+        expected_gpu_total_mb: int = 0,
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
     ) -> None:
@@ -621,12 +628,45 @@ class MossAudioEncoderGgml:
             allow_non_amd_vulkan=allow_non_amd_vulkan,
         )
 
-        if not selected or gpu_device_index < 0 or gpu_device_index >= len(selected):
-            raise RuntimeError(
-                f"ggml GPU 设备不可用（检测到 {len(selected)} 张独立显卡，请求索引 {gpu_device_index}）；"
-                "正式 ASR 流程已禁用 CPU 回退。请检查显卡驱动与推理运行库。"
+        chosen: dict[str, Any] | None = None
+        req_dev_name = str(gpu_device_name or "").strip()
+        if req_dev_name:
+            wanted = req_dev_name.upper()
+            for cand in selected:
+                if str(cand.get("name") or "").upper() == wanted:
+                    chosen = cand
+                    break
+            if chosen is None:
+                avail = ", ".join(str(c.get("name") or "") for c in selected) or "无"
+                raise RuntimeError(
+                    f"请求的 ggml GPU 设备 {req_dev_name} 不可用（可用设备：{avail}）；"
+                    "已禁用设备回退与 CPU 回退，请检查显卡驱动与推理运行库。"
+                )
+        elif eff_backend == "cuda":
+            wanted_cuda = f"CUDA{int(gpu_device_index)}"
+            for cand in selected:
+                if str(cand.get("name") or "").upper() == wanted_cuda:
+                    chosen = cand
+                    break
+            if chosen is None:
+                avail = ", ".join(str(c.get("name") or "") for c in selected) or "无"
+                raise RuntimeError(
+                    f"请求的 CUDA 设备 {wanted_cuda} 不可用（可用设备：{avail}）；"
+                    "已禁用设备回退与 CPU 回退，请检查显卡驱动与推理运行库。"
+                )
+        else:
+            if not selected or gpu_device_index < 0 or gpu_device_index >= len(selected):
+                raise RuntimeError(
+                    f"ggml GPU 设备不可用（检测到 {len(selected)} 张独立显卡，请求索引 {gpu_device_index}）；"
+                    "正式 ASR 流程已禁用 CPU 回退。请检查显卡驱动与推理运行库。"
+                )
+            chosen = selected[gpu_device_index]
+        if eff_backend == "vulkan" and (expected_gpu_name or expected_gpu_total_mb > 0):
+            validate_vulkan_device_identity(
+                chosen,
+                expected_name=expected_gpu_name,
+                expected_total_mb=expected_gpu_total_mb,
             )
-        chosen = selected[gpu_device_index]
         self.device_name = str(chosen["name"])
         self.gpu_dev = handle_by_name[self.device_name]
         self.backend = self.b.ggml_backend_dev_init(self.gpu_dev, None)
@@ -1175,6 +1215,9 @@ class MossGgmlEngine:
         kv_unified: bool = False,
         auto_fallback_parallel: bool = False,
         gpu_device_index: int = 0,
+        gpu_device_name: str = "",
+        expected_gpu_name: str = "",
+        expected_gpu_total_mb: int = 0,
         backend: str = "",
         allow_non_amd_vulkan: bool = False,
     ) -> None:
@@ -1203,6 +1246,9 @@ class MossGgmlEngine:
                 self.libs,
                 mmproj_path,
                 gpu_device_index=gpu_device_index,
+                gpu_device_name=gpu_device_name,
+                expected_gpu_name=expected_gpu_name,
+                expected_gpu_total_mb=expected_gpu_total_mb,
                 backend=backend,
                 allow_non_amd_vulkan=allow_non_amd_vulkan,
             )

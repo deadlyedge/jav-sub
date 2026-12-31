@@ -204,6 +204,23 @@ def _classify_single_token(token: str) -> VocalisationClass:
     return "other"
 
 
+def classify_vocalisation_tokens(text: str) -> tuple[list[VocalisationClass], bool]:
+    """Classify every whitespace/punctuation-delimited token individually without promotion.
+
+    Returns ``(token_classes, has_question_mark)``. Empty/punctuation-only text yields ``([], False)``.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ([], False)
+    if QUESTION_MARK_RE.search(cleaned):
+        return ([], True)
+    normalized = _normalize_for_matching(cleaned)
+    parts = [part for part in TOKEN_SPLIT_RE.split(normalized) if part]
+    if not parts:
+        return ([], False)
+    return ([_classify_single_token(part) for part in parts], False)
+
+
 def classify_vocalisation_text(text: str) -> tuple[VocalisationClass, int]:
     """Classify a single cue's text and return ``(class_label, token_count)``.
 

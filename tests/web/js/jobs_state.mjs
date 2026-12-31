@@ -90,6 +90,15 @@ const sumRun = computeJobsSummary(batch);
 assert.equal(sumRun.text, '1 运行中 · 117 排队 · 共 119 项');
 assert.equal(sumRun.windowTitle, '(75% · 2/119) jav-sub');
 
+const sumMultiGpu = computeJobsSummary([
+  { id: 'd1', status: 'done' },
+  { id: 'r1', status: 'running', progress: 40 },
+  { id: 'r2', status: 'running', progress: 80 },
+  { id: 'q1', status: 'queued' },
+]);
+assert.equal(sumMultiGpu.text, '2 运行中 · 1 排队 · 共 4 项');
+assert.equal(sumMultiGpu.windowTitle, '(2 运行中 · 1/4) jav-sub');
+
 const sumPaused = computeJobsSummary([
   { id: 'd1', status: 'done' },
   { id: 'p1', status: 'paused' },

@@ -123,6 +123,8 @@ def runtime_spec_for_backend(backend: str) -> PinnedRuntimeSpec:
 
 _RUNTIME_LOCK = threading.Condition(threading.Lock())
 _RUNTIME_INSTALLING = False
+_GGUF_DOWNLOAD_LOCK = threading.Condition(threading.Lock())
+_GGUF_DOWNLOADING: set[tuple[str, str]] = set()
 _PREFETCH_LOCK = threading.Lock()
 _PREFETCH_THREAD: threading.Thread | None = None
 
@@ -688,6 +690,7 @@ def resolve_gguf_files(
     ms_repo = _MODELSCOPE_MIRROR_REPOS.get(repo_id.strip().lower(), "")
 
     resolved: list[Path] = []
+    repo_key = repo_id.strip().lower()
     for idx, fname in enumerate(filenames):
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
@@ -701,53 +704,73 @@ def resolve_gguf_files(
             if idx < len(file_labels) and file_labels[idx].strip()
             else f"模型文件 {fname}"
         )
-        if (
-            snapshot.cn_mirror_enabled
-            and ms_repo
-            and not exp.strip()
-            and not snapshot.raw("HF_ENDPOINT", "").strip()
-        ):
-            try:
-                ms_path = _download_gguf_from_modelscope(
-                    paths,
-                    snapshot,
-                    repo_id,
-                    ms_repo,
-                    fname,
-                    label=label,
-                    cancel_event=cancel_event,
-                    on_status=on_status,
-                )
-                resolved.append(ms_path)
+        dl_key = (repo_key, fname.strip().lower())
+        waited_peer = False
+        with _GGUF_DOWNLOAD_LOCK:
+            while dl_key in _GGUF_DOWNLOADING:
+                if not waited_peer and on_status is not None:
+                    waited_peer = True
+                    on_status(f"{label}正在下载，等待准备完成...")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
+                _GGUF_DOWNLOAD_LOCK.wait(timeout=0.25)
+            loc = _find_local_gguf(paths, repo_id, fname, exp)
+            if loc is not None:
+                resolved.append(loc)
                 continue
-            except JobCancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("ModelScope download failed for %s/%s, falling back to HF: %s", ms_repo, fname, exc)
-                if on_status is not None:
-                    on_status(f"{label}魔搭镜像下载失败，自动回退 Hugging Face...")
-        prog = DownloadProgressLogger(label, on_status)
-        tqdm_cls = _make_hf_progress_tqdm_class(prog) if on_status is not None else None
-        dl_kwargs: dict[str, Any] = {
-            "repo_id": repo_id,
-            "filename": fname,
-            "cache_dir": str(hub_cache),
-            "endpoint": snapshot.hf_endpoint,
-        }
-        if snapshot.cn_mirror_enabled and not snapshot.raw("HF_ENDPOINT", "").strip():
-            # Never forward user HF auth tokens to the built-in public third-party mirror.
-            dl_kwargs["token"] = False
-        if tqdm_cls is not None:
-            dl_kwargs["tqdm_class"] = tqdm_cls
-        downloaded = hf_hub_download(**dl_kwargs)
-        if cancel_event is not None and cancel_event.is_set():
-            raise JobCancelledError("任务已取消")
-        dpath = Path(downloaded).resolve()
-        if not dpath.is_file() or dpath.stat().st_size <= 0:
-            raise AppError("MODEL_DOWNLOAD_INCOMPLETE", f"模型文件下载不完整：{fname}")
-        if prog.started:
-            prog.emit_done(verified=False)
-        resolved.append(dpath)
+            _GGUF_DOWNLOADING.add(dl_key)
+        try:
+            if (
+                snapshot.cn_mirror_enabled
+                and ms_repo
+                and not exp.strip()
+                and not snapshot.raw("HF_ENDPOINT", "").strip()
+            ):
+                try:
+                    ms_path = _download_gguf_from_modelscope(
+                        paths,
+                        snapshot,
+                        repo_id,
+                        ms_repo,
+                        fname,
+                        label=label,
+                        cancel_event=cancel_event,
+                        on_status=on_status,
+                    )
+                    resolved.append(ms_path)
+                    continue
+                except JobCancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("ModelScope download failed for %s/%s, falling back to HF: %s", ms_repo, fname, exc)
+                    if on_status is not None:
+                        on_status(f"{label}魔搭镜像下载失败，自动回退 Hugging Face...")
+            prog = DownloadProgressLogger(label, on_status)
+            tqdm_cls = _make_hf_progress_tqdm_class(prog) if on_status is not None else None
+            dl_kwargs: dict[str, Any] = {
+                "repo_id": repo_id,
+                "filename": fname,
+                "cache_dir": str(hub_cache),
+                "endpoint": snapshot.hf_endpoint,
+            }
+            if snapshot.cn_mirror_enabled and not snapshot.raw("HF_ENDPOINT", "").strip():
+                # Never forward user HF auth tokens to the built-in public third-party mirror.
+                dl_kwargs["token"] = False
+            if tqdm_cls is not None:
+                dl_kwargs["tqdm_class"] = tqdm_cls
+            downloaded = hf_hub_download(**dl_kwargs)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            dpath = Path(downloaded).resolve()
+            if not dpath.is_file() or dpath.stat().st_size <= 0:
+                raise AppError("MODEL_DOWNLOAD_INCOMPLETE", f"模型文件下载不完整：{fname}")
+            if prog.started:
+                prog.emit_done(verified=False)
+            resolved.append(dpath)
+        finally:
+            with _GGUF_DOWNLOAD_LOCK:
+                _GGUF_DOWNLOADING.discard(dl_key)
+                _GGUF_DOWNLOAD_LOCK.notify_all()
     return resolved
 
 

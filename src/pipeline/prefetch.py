@@ -264,12 +264,10 @@ class AudioScheduler:
         self._source_slow: dict[str, bool] = {}
         self._moved_next_keys: set[str] = set()
 
-        self._fg_key: str | None = None
-        self._fg_needs_budget = False
-        self._fg_extracting = 0
-        self._fg_extract_token: str | None = None
-        self._fg_waiter: _FgWaiter | None = None
-        self._fg_clearance: _FgClearance | None = None
+        self._fg_needs_budget: dict[str, bool] = {}
+        self._fg_extract_tokens: dict[str, str] = {}
+        self._fg_waiters: dict[str, _FgWaiter] = {}
+        self._fg_clearances: list[_FgClearance] = []
 
         self._key_drain_waiters: dict[str, list[threading.Event]] = {}
         self._idle_waiters: list[threading.Event] = []
@@ -500,80 +498,108 @@ class AudioScheduler:
     # ------------------------------------------------------------------
 
     def _try_grant_fg_clearance(self) -> None:
-        clr = self._fg_clearance
-        if clr is None or clr.future.done():
-            self._fg_clearance = None
-            return
-        # Tier 1: Enforce `F + B <= extract_cap` and 2 GiB background disk safety margin.
-        if self._active_extracts:
-            over_slots = (self._fg_extracting + len(self._active_extracts)) > clr.extract_cap
-            over_disk = clr.needs_disk and not self._budget.background_fits_with_foreground(
-                clr.dest_dir, clr.plan, fg_token=clr.fg_token
+        while self._fg_clearances:
+            clr = self._fg_clearances[0]
+            if clr.future.done():
+                self._fg_clearances.pop(0)
+                continue
+
+            fg_active = len(self._fg_extract_tokens)
+            bg_active = len(self._active_extracts)
+            over_slots = (fg_active + bg_active + 1) > clr.extract_cap
+            over_disk_with_bg = (
+                clr.needs_disk
+                and bool(self._active_extracts)
+                and not self._budget.background_fits_with_foreground(
+                    clr.dest_dir, clr.plan, fg_token=clr.fg_token
+                )
             )
-            if over_slots or over_disk:
-                uncancelled = sorted(
-                    (w for w in self._active_extracts.values() if not w.cancel_event.is_set()),
+
+            # Tier 1: Enforce `F + B + 1 <= extract_cap` and 2 GiB background disk safety margin.
+            if over_slots or over_disk_with_bg:
+                uncancelled_bg = sorted(
+                    (
+                        w
+                        for w in self._active_extracts.values()
+                        if not w.cancel_event.is_set() and w.key not in self._fg_waiters
+                    ),
                     key=lambda w: w.priority_rank,
                     reverse=True,
                 )
-                to_evict = max(0, len(uncancelled) - max(0, clr.extract_cap - self._fg_extracting)) if over_slots else 0
-                if over_disk and to_evict == 0 and uncancelled:
-                    to_evict = 1
-                for victim in uncancelled[:to_evict]:
-                    t = self._tasks.get(victim.key)
-                    if t is not None and t.attempt_id == victim.attempt_id:
-                        self._tasks.pop(victim.key, None)
-                    victim.cancel_event.set()
-                return  # Wait asynchronously for `EXTRACT_DONE` to call `_reconcile()`.
+                if uncancelled_bg:
+                    needed_free = (fg_active + bg_active + 1) - clr.extract_cap if over_slots else 0
+                    to_evict = max(1 if over_disk_with_bg else 0, needed_free)
+                    for victim in uncancelled_bg[:to_evict]:
+                        t = self._tasks.get(victim.key)
+                        if t is not None and t.attempt_id == victim.attempt_id:
+                            self._tasks.pop(victim.key, None)
+                        victim.cancel_event.set()
+                return  # Wait asynchronously for `EXTRACT_DONE` or `FG_EXTRACT_DONE` to call `_reconcile()`.
 
-        # Tier 2: Reclaim lowest-priority READY audio if disk is insufficient for foreground itself.
-        if clr.needs_disk:
-            reclaim_target, hard_min_free = self._budget.foreground_targets(clr.plan)
-            while True:
-                free_b = self._budget.probe_free_bytes(clr.dest_dir)
-                if free_b is None or free_b >= reclaim_target:
-                    break
-                ready_tasks = sorted(
-                    (t for t in self._tasks.values() if t.phase == AudioPhase.READY and t.key != self._fg_key),
-                    key=lambda t: t.priority_rank,
-                    reverse=True,
-                )
-                if not ready_tasks:
-                    break
-                victim = ready_tasks[0]
-                if victim.work_dir is not None:
-                    _cleanup_attempt_dir(victim.work_dir, stop_at=self._session_dir)
-                logger.info("Reclaimed ready prefetched audio (%s) to free disk space for foreground.", victim.candidate.label)
-                victim.phase = AudioPhase.PLANNED if victim.plan is not None else AudioPhase.QUEUED
-                victim.result, victim.work_dir = None, None
-
-            free_final = self._budget.probe_free_bytes(clr.dest_dir)
-            if hard_min_free is not None and free_final is not None and free_final < hard_min_free:
-                self._fg_clearance = None
-                self._budget.release(clr.fg_token)
-                if self._fg_extract_token == clr.fg_token:
-                    self._fg_extracting, self._fg_extract_token = 0, None
-                self._fg_needs_budget = False
-                label = "超长音频" if clr.plan.use_raw_pcm else "音频"
-                clr.future.set_exception(
-                    AppError(
-                        "INSUFFICIENT_DISK_SPACE",
-                        f"临时目录所在磁盘剩余空间不足（提取{label}需约 {hard_min_free / (1024**3):.2f} GiB，当前可用 {free_final / (1024**3):.2f} GiB）。",
+            # Tier 2: Reclaim lowest-priority READY audio if disk is insufficient for foreground itself.
+            if clr.needs_disk:
+                reclaim_target, hard_min_free = self._budget.foreground_targets(clr.plan)
+                while True:
+                    free_b = self._budget.probe_free_bytes(clr.dest_dir)
+                    other_res = self._budget.reserved_excluding(clr.fg_token)
+                    if free_b is None or (free_b - other_res) >= reclaim_target:
+                        break
+                    ready_tasks = sorted(
+                        (
+                            t
+                            for t in self._tasks.values()
+                            if t.phase == AudioPhase.READY and t.key not in self._fg_needs_budget
+                        ),
+                        key=lambda t: t.priority_rank,
+                        reverse=True,
                     )
-                )
-                return
+                    if not ready_tasks:
+                        break
+                    victim = ready_tasks[0]
+                    if victim.work_dir is not None:
+                        _cleanup_attempt_dir(victim.work_dir, stop_at=self._session_dir)
+                    logger.info(
+                        "Reclaimed ready prefetched audio (%s) to free disk space for foreground.",
+                        victim.candidate.label,
+                    )
+                    victim.phase = AudioPhase.PLANNED if victim.plan is not None else AudioPhase.QUEUED
+                    victim.result, victim.work_dir = None, None
 
-        self._fg_clearance = None
-        self._fg_needs_budget = False
-        self._refresh_queue_from_provider()
-        clr.future.set_result(None)
+                free_final = self._budget.probe_free_bytes(clr.dest_dir)
+                other_res_final = self._budget.reserved_excluding(clr.fg_token)
+                eff_free = (free_final - other_res_final) if free_final is not None else None
+                if hard_min_free is not None and eff_free is not None and eff_free < hard_min_free:
+                    # Wait for another active foreground's reservation to settle if raw free disk is still sufficient.
+                    if fg_active > 0 and free_final is not None and free_final >= hard_min_free:
+                        return
+                    self._fg_clearances.pop(0)
+                    if clr.key in self._fg_needs_budget:
+                        self._fg_needs_budget[clr.key] = False
+                    label = "超长音频" if clr.plan.use_raw_pcm else "音频"
+                    clr.future.set_exception(
+                        AppError(
+                            "INSUFFICIENT_DISK_SPACE",
+                            f"临时目录所在磁盘剩余空间不足（提取{label}需约 {hard_min_free / (1024**3):.2f} GiB，当前可用 {max(0, eff_free) / (1024**3):.2f} GiB）。",
+                        )
+                    )
+                    continue
+
+            # Atomic admission: reserve slot and disk budget strictly upon grant.
+            self._fg_clearances.pop(0)
+            self._fg_extract_tokens[clr.fg_token] = clr.key
+            if clr.needs_disk and clr.plan.estimated_bytes is not None:
+                self._budget.reserve(clr.fg_token, int(clr.plan.estimated_bytes))
+            if clr.key in self._fg_needs_budget:
+                self._fg_needs_budget[clr.key] = False
+            self._refresh_queue_from_provider()
+            clr.future.set_result(None)
 
     def _reconcile(self) -> int:
         started = 0
-        # 1. Sync tasks with latest ordered queue snapshot (foreground task stays protected).
+        # 1. Sync tasks with latest ordered queue snapshot (foreground tasks stay protected).
         queue_by_key = {c.key: (idx, c) for idx, c in enumerate(self._queue)}
         for k, task in list(self._tasks.items()):
-            if k == self._fg_key:
+            if k in self._fg_needs_budget:
                 continue
             if k not in queue_by_key:
                 self._tasks.pop(k, None)
@@ -604,14 +630,14 @@ class AudioScheduler:
             self._release_ws_lock_if_idle(ignore_ready=self._paused)
             return 0
 
-        # 4. Block background admission while foreground hasn't confirmed its disk budget/clearance.
-        if (self._fg_key is not None and self._fg_needs_budget) or self._fg_clearance is not None:
+        # 4. Block background admission while any foreground hasn't confirmed its disk budget/clearance.
+        if any(self._fg_needs_budget.values()) or self._fg_clearances:
             self._release_ws_lock_if_idle()
             return 0
 
         # 5A. Launch bounded parallel probes for eligible head queued candidates.
         for idx, cand in enumerate(self._queue):
-            if cand.key == self._fg_key or cand.job_kind != "video" or cand.has_generation or cand.key in self._failed_keys:
+            if cand.key in self._fg_needs_budget or cand.job_kind != "video" or cand.has_generation or cand.key in self._failed_keys:
                 continue
             eff_n, is_auto = self._effective_concurrency(cand.video_path, cand.snapshot)
             if eff_n <= 0:
@@ -624,7 +650,7 @@ class AudioScheduler:
                 task.auto_mode = is_auto
             if task.phase != AudioPhase.QUEUED:
                 continue
-            planned_bg = sum(1 for t in self._tasks.values() if t.phase == AudioPhase.PLANNED and t.key != self._fg_key)
+            planned_bg = sum(1 for t in self._tasks.values() if t.phase == AudioPhase.PLANNED and t.key not in self._fg_needs_budget)
             if len(self._active_probes) + len(self._active_extracts) + self._count_ready() + planned_bg >= eff_n:
                 break
             if not self._try_acquire_ws_lock():
@@ -634,8 +660,9 @@ class AudioScheduler:
             started += 1
 
         # 5B. Strict queue-order extraction admission (probe completion order never changes admission).
+        fg_extracting = len(self._fg_extract_tokens)
         for cand in self._queue:
-            if cand.key == self._fg_key or cand.job_kind != "video" or cand.has_generation or cand.key in self._failed_keys:
+            if cand.key in self._fg_needs_budget or cand.job_kind != "video" or cand.has_generation or cand.key in self._failed_keys:
                 continue
             eff_n, _is_auto = self._effective_concurrency(cand.video_path, cand.snapshot)
             if eff_n <= 0:
@@ -646,7 +673,7 @@ class AudioScheduler:
             if task.phase in (AudioPhase.QUEUED, AudioPhase.PROBING):
                 break  # Head-of-line order: never admit lower-priority task while head is probing.
             b_cnt, r_cnt = len(self._active_extracts), self._count_ready()
-            if b_cnt + r_cnt >= eff_n or self._fg_extracting + b_cnt >= eff_n:
+            if b_cnt + r_cnt >= eff_n or fg_extracting + b_cnt >= eff_n:
                 break
             plan = task.plan
             if plan is None or plan.estimated_bytes is None or plan.estimated_bytes <= 0:
@@ -697,30 +724,35 @@ class AudioScheduler:
                 reply.set_result(started)
         elif kind == AudioEvent.CLAIM_FG:
             k, needs_audio = payload
-            self._fg_key = k
             self._failed_keys.discard(k)
             self._queue = [c for c in self._queue if c.key != k]
             task = self._tasks.get(k)
-            self._fg_needs_budget = needs_audio and (
+            self._fg_needs_budget[k] = needs_audio and (
                 task is None or task.phase not in (AudioPhase.EXTRACTING, AudioPhase.READY)
             )
             self._reconcile()
         elif kind == AudioEvent.RELEASE_FG:
             k, reply = payload
             self._queue = [c for c in self._queue if c.key != k]
-            if self._fg_key == k:
-                self._fg_key, self._fg_needs_budget, self._low_disk_warned = None, False, False
-                if self._fg_waiter is not None and self._fg_waiter.key == k:
-                    if not self._fg_waiter.future.done():
-                        self._fg_waiter.future.set_result(None)
-                    self._fg_waiter = None
-                if self._fg_clearance is not None and self._fg_clearance.key == k:
-                    clr, self._fg_clearance = self._fg_clearance, None
+            if k in self._fg_needs_budget:
+                self._fg_needs_budget.pop(k, None)
+                self._low_disk_warned = False
+            waiter = self._fg_waiters.pop(k, None)
+            if waiter is not None and not waiter.future.done():
+                waiter.future.set_result(None)
+            remaining_clearances: list[_FgClearance] = []
+            for clr in self._fg_clearances:
+                if clr.key == k:
                     self._budget.release(clr.fg_token)
-                    if self._fg_extract_token == clr.fg_token:
-                        self._fg_extracting, self._fg_extract_token = 0, None
+                    self._fg_extract_tokens.pop(clr.fg_token, None)
                     if not clr.future.done():
                         clr.future.set_exception(JobCancelledError("任务已释放"))
+                else:
+                    remaining_clearances.append(clr)
+            self._fg_clearances = remaining_clearances
+            for tok in [t for t, owner in self._fg_extract_tokens.items() if owner == k]:
+                self._fg_extract_tokens.pop(tok, None)
+                self._budget.release(tok)
             self._reconcile()
             if reply is not None and not reply.done():
                 reply.set_result(None)
@@ -728,8 +760,7 @@ class AudioScheduler:
             self._on_begin_acquire(*payload)
         elif kind == AudioEvent.ABORT_FG_WAIT:
             k = payload
-            if self._fg_waiter is not None and self._fg_waiter.key == k:
-                self._fg_waiter = None
+            self._fg_waiters.pop(k, None)
             t = self._tasks.pop(k, None)
             if t is not None:
                 t.cancel_event.set()
@@ -738,8 +769,9 @@ class AudioScheduler:
                     w.cancel_event.set()
             self._reconcile()
         elif kind == AudioEvent.FG_ADOPTED:
-            _k, waited_in_flight, auto_mode, wait_s, was_moved_next, snapshot, reply = payload
-            self._fg_needs_budget = False
+            k, waited_in_flight, auto_mode, wait_s, was_moved_next, snapshot, reply = payload
+            if k in self._fg_needs_budget:
+                self._fg_needs_budget[k] = False
             if (
                 waited_in_flight
                 and auto_mode
@@ -763,26 +795,22 @@ class AudioScheduler:
             if self._closed:
                 reply.set_exception(JobCancelledError("调度器已关闭"))
                 return
-            self._fg_extracting, self._fg_extract_token = 1, fg_token
-            if needs_disk and plan.estimated_bytes is not None:
-                self._budget.reserve(fg_token, int(plan.estimated_bytes))
-            self._fg_clearance = _FgClearance(k, plan, dest_dir, needs_disk, max(1, eff_n), fg_token, reply)
+            self._fg_clearances.append(_FgClearance(k, plan, dest_dir, needs_disk, max(1, eff_n), fg_token, reply))
             self._reconcile()
         elif kind == AudioEvent.ABORT_FG_CLEARANCE:
-            _k, fg_token = payload
-            if self._fg_clearance is not None and self._fg_clearance.fg_token == fg_token:
-                self._fg_clearance = None
+            k, fg_token = payload
+            self._fg_clearances = [c for c in self._fg_clearances if c.fg_token != fg_token]
             self._budget.release(fg_token)
-            if self._fg_extract_token == fg_token:
-                self._fg_extracting, self._fg_extract_token = 0, None
-            self._fg_needs_budget = False
+            self._fg_extract_tokens.pop(fg_token, None)
+            if k in self._fg_needs_budget:
+                self._fg_needs_budget[k] = False
             self._reconcile()
         elif kind == AudioEvent.FG_EXTRACT_DONE:
-            _k, fg_token, prepared, reply = payload
+            k, fg_token, prepared, reply = payload
             self._budget.release(fg_token)
-            if self._fg_extract_token == fg_token:
-                self._fg_extracting, self._fg_extract_token = 0, None
-            self._fg_needs_budget = False
+            self._fg_extract_tokens.pop(fg_token, None)
+            if k in self._fg_needs_budget:
+                self._fg_needs_budget[k] = False
             if prepared is not None:
                 self._record_sample(prepared)
             self._refresh_queue_from_provider()
@@ -809,33 +837,33 @@ class AudioScheduler:
         if self._closed:
             reply.set_exception(JobCancelledError("调度器已关闭"))
             return
-        owned_fg = self._fg_key != k
-        self._fg_key = k
+        owned_fg = k not in self._fg_needs_budget
+        self._fg_needs_budget.setdefault(k, False)
         self._failed_keys.discard(k)
         self._queue = [c for c in self._queue if c.key != k]
         was_moved_next = k in self._moved_next_keys
         self._moved_next_keys.discard(k)
         task = self._tasks.get(k)
         if task is not None and task.phase == AudioPhase.READY:
-            self._fg_needs_budget = True  # Cleared on FG_ADOPTED; protects fallback if adoption fails.
+            self._fg_needs_budget[k] = True  # Cleared on FG_ADOPTED; protects fallback if adoption fails.
             self._tasks.pop(k, None)
             reply.set_result(("ready", (task.result, task.work_dir, False, 0.0, task.auto_mode, was_moved_next), owned_fg))
-        elif task is not None and task.phase == AudioPhase.EXTRACTING:
+        elif task is not None and task.phase == AudioPhase.EXTRACTING and not task.cancel_event.is_set():
             wf: Future[Any] = Future()
-            self._fg_waiter = _FgWaiter("extract", k, task.attempt_id, time.monotonic(), task.auto_mode, was_moved_next, wf)
+            self._fg_waiters[k] = _FgWaiter("extract", k, task.attempt_id, time.monotonic(), task.auto_mode, was_moved_next, wf)
             reply.set_result(("wait_extract", wf, owned_fg))
-        elif task is not None and task.phase == AudioPhase.PROBING:
-            self._fg_needs_budget = True
+        elif task is not None and task.phase == AudioPhase.PROBING and not task.cancel_event.is_set():
+            self._fg_needs_budget[k] = True
             wf = Future()
-            self._fg_waiter = _FgWaiter("probe", k, task.attempt_id, time.monotonic(), task.auto_mode, was_moved_next, wf)
+            self._fg_waiters[k] = _FgWaiter("probe", k, task.attempt_id, time.monotonic(), task.auto_mode, was_moved_next, wf)
             reply.set_result(("wait_probe", wf, owned_fg))
-        elif task is not None and task.phase == AudioPhase.PLANNED and task.plan is not None:
-            self._fg_needs_budget = True
+        elif task is not None and task.plan is not None and task.phase in (AudioPhase.PLANNED, AudioPhase.EXTRACTING):
+            self._fg_needs_budget[k] = True
             plan = task.plan
             self._tasks.pop(k, None)
             reply.set_result(("planned", plan, owned_fg))
         else:
-            self._fg_needs_budget = True
+            self._fg_needs_budget[k] = True
             if task is not None:
                 self._tasks.pop(k, None)
             reply.set_result(("need_probe", None, owned_fg))
@@ -853,8 +881,9 @@ class AudioScheduler:
                 self._failed_keys.add(key)
             else:
                 task.phase = AudioPhase.QUEUED
-        if self._fg_waiter is not None and self._fg_waiter.kind == "probe" and self._fg_waiter.attempt_id == attempt_id:
-            waiter, self._fg_waiter = self._fg_waiter, None
+        waiter = self._fg_waiters.get(key)
+        if waiter is not None and waiter.kind == "probe" and waiter.attempt_id == attempt_id:
+            self._fg_waiters.pop(key, None)
             self._tasks.pop(key, None)
             if not waiter.future.done():
                 waiter.future.set_result(plan_for_waiter)
@@ -891,9 +920,11 @@ class AudioScheduler:
         else:
             _cleanup_attempt_dir(work_dir, stop_at=self._session_dir)
 
-        if self._fg_waiter is not None and self._fg_waiter.kind == "extract" and self._fg_waiter.attempt_id == attempt_id:
-            waiter, self._fg_waiter = self._fg_waiter, None
-            self._fg_needs_budget = True  # Cleared on FG_ADOPTED; protects fallback if adoption fails or extract failed.
+        waiter = self._fg_waiters.get(key)
+        if waiter is not None and waiter.kind == "extract" and waiter.attempt_id == attempt_id:
+            self._fg_waiters.pop(key, None)
+            if key in self._fg_needs_budget:
+                self._fg_needs_budget[key] = True  # Cleared on FG_ADOPTED; protects fallback if adoption fails or extract failed.
             wait_s = max(0.0, time.monotonic() - waiter.started_at)
             if promoted and prepared is not None:
                 self._tasks.pop(key, None)
@@ -941,12 +972,14 @@ class AudioScheduler:
     def _on_shutdown(self, done_ev: threading.Event) -> None:
         self._closed, self._paused = True, True
         self._shutdown_waiters.append(done_ev)
-        if self._fg_waiter is not None and not self._fg_waiter.future.done():
-            self._fg_waiter.future.set_exception(JobCancelledError("调度器已关闭"))
-        self._fg_waiter = None
-        if self._fg_clearance is not None and not self._fg_clearance.future.done():
-            self._fg_clearance.future.set_exception(JobCancelledError("调度器已关闭"))
-        self._fg_clearance = None
+        for waiter in self._fg_waiters.values():
+            if not waiter.future.done():
+                waiter.future.set_exception(JobCancelledError("调度器已关闭"))
+        self._fg_waiters.clear()
+        for clr in self._fg_clearances:
+            if not clr.future.done():
+                clr.future.set_exception(JobCancelledError("调度器已关闭"))
+        self._fg_clearances.clear()
         for t in self._tasks.values():
             t.cancel_event.set()
             if t.phase == AudioPhase.READY and t.work_dir is not None:
@@ -1029,7 +1062,7 @@ class AudioScheduler:
         empty = {"foreground_extracting": 0, "probing": 0, "extracting": 0, "ready": 0, "reserved_bytes": 0}
         return self._query(
             lambda: {
-                "foreground_extracting": self._fg_extracting,
+                "foreground_extracting": len(self._fg_extract_tokens),
                 "probing": len(self._active_probes),
                 "extracting": len(self._active_extracts),
                 "ready": self._count_ready(),

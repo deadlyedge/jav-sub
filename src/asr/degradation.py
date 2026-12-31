@@ -14,6 +14,15 @@ ACTION_NONE = "none"
 ACTION_WARN = "warn"
 ACTION_ABORT = "abort"
 
+TOLERANCE_STRICT = "strict"
+TOLERANCE_AUTO = "auto"
+TOLERANCE_RELAXED = "relaxed"
+
+# Upstream v1.1.22 relaxed preset: total unresolved empty ranges may not exceed
+# min(360s, 20% of the film). Mirrors the previous `_DEGRADED_TOLERANCE_LIMITS["relaxed"]`.
+_RELAXED_MAX_SECONDS = 360.0
+_RELAXED_MAX_RATIO = 0.20
+
 _EPSILON = 1e-6
 
 
@@ -63,17 +72,32 @@ class DegradationPolicy:
 
 
 def policy_from_snapshot(snapshot: ConfigSnapshot, *, total_duration_s: float) -> DegradationPolicy:
-    """从**配置快照**构建降级策略（缺失的键回落到 ADR-0001 的默认值）。"""
-    return DegradationPolicy(
-        mode=str(snapshot.get("ASR_DEGRADED_MODE", MODE_WARN)),
-        warn_line_s=compute_warn_line_s(
-            total_duration_s=total_duration_s,
-            warn_seconds=float(snapshot.get("ASR_DEGRADED_WARN_SECONDS", 60.0)),
-            warn_ratio=float(snapshot.get("ASR_DEGRADED_WARN_RATIO", 0.05)),
-        ),
-        hard_cap_s=compute_hard_cap_s(
+    """从**配置快照**构建降级策略（缺失的键回落到 ADR-0001 的默认值）。
+
+    `ASR_DEGRADED_TOLERANCE`（上游 v1.1.22 兼容预设）在上述五个键之上生效：
+    - `strict`：强制严格模式，告警线 0，任何未恢复空段即中止；
+    - `relaxed`：硬顶收紧为 `min(360s, 全片时长 × 20%)`（其余键不变）；
+    - `auto`（默认）：完全由 `ASR_DEGRADED_*` 五个键决定。
+    """
+    tolerance = str(snapshot.get("ASR_DEGRADED_TOLERANCE", TOLERANCE_AUTO) or TOLERANCE_AUTO).strip().lower()
+    if tolerance == TOLERANCE_STRICT:
+        return DegradationPolicy(mode=MODE_STRICT, warn_line_s=0.0, hard_cap_s=0.0)
+    warn_line_s = compute_warn_line_s(
+        total_duration_s=total_duration_s,
+        warn_seconds=float(snapshot.get("ASR_DEGRADED_WARN_SECONDS", 60.0)),
+        warn_ratio=float(snapshot.get("ASR_DEGRADED_WARN_RATIO", 0.05)),
+    )
+    if tolerance == TOLERANCE_RELAXED:
+        total = max(0.0, float(total_duration_s))
+        hard_cap_s = min(_RELAXED_MAX_SECONDS, total * _RELAXED_MAX_RATIO)
+    else:
+        hard_cap_s = compute_hard_cap_s(
             total_duration_s=total_duration_s,
             hard_seconds=float(snapshot.get("ASR_DEGRADED_HARD_SECONDS", 600.0)),
             hard_ratio=float(snapshot.get("ASR_DEGRADED_HARD_RATIO", 0.30)),
-        ),
+        )
+    return DegradationPolicy(
+        mode=str(snapshot.get("ASR_DEGRADED_MODE", MODE_WARN)),
+        warn_line_s=warn_line_s,
+        hard_cap_s=hard_cap_s,
     )

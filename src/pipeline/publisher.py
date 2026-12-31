@@ -7,6 +7,7 @@ import math
 import os
 import shutil
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,8 @@ class PublishedOutput:
     cue_count: int
     export_error: str = ""
     export_error_code: str = ""
+    skipped_empty_export: bool = False
+    source_cue_count: int = 0
 
 
 def _is_safe_archive_member_name(name: str) -> bool:
@@ -71,27 +74,35 @@ def _manifest_count(manifest: dict[str, Any], key: str) -> int:
     return value
 
 
-def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool, int, int]:
-    """Fast non-hashing check returning `(archive_available, has_translation, degraded_count, degraded_empty_count)` for UI menus."""
+def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool, bool, int, int]:
+    """Fast non-hashing check returning `(archive_available, has_translation, has_source, degraded_count, degraded_empty_count)` for UI menus."""
     raw = str(gen_dir_str or "").strip()
     if not raw:
-        return (False, False, 0, 0)
+        return (False, False, False, 0, 0)
     gen_dir = Path(raw)
     manifest_path = gen_dir / "manifest.json"
     if not manifest_path.is_file():
-        return (False, False, 0, 0)
+        return (False, False, False, 0, 0)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return (False, False, 0, 0)
+        return (False, False, False, 0, 0)
     if not isinstance(manifest, dict) or manifest.get("schema") != GENERATION_MANIFEST_SCHEMA:
-        return (False, False, 0, 0)
+        return (False, False, False, 0, 0)
     bilingual_name = str(manifest.get("bilingual_filename") or "")
     if not _is_safe_archive_member_name(bilingual_name) or not (gen_dir / bilingual_name).is_file():
-        return (False, False, 0, 0)
+        return (False, False, False, 0, 0)
+    raw_count = manifest.get("source_cue_count") if "source_cue_count" in manifest else manifest.get("cue_count")
+    if isinstance(raw_count, bool):
+        return (False, False, False, 0, 0)
+    try:
+        has_source = int(raw_count or 0) > 0
+    except (TypeError, ValueError):
+        return (False, False, False, 0, 0)
     return (
         True,
         bool(manifest.get("has_translation")),
+        has_source,
         _manifest_count(manifest, "asr_degraded_count"),
         _manifest_count(manifest, "asr_degraded_empty_count"),
     )
@@ -439,6 +450,12 @@ def render_srt_from_generation(
         )
         translations.append(str(rec.get("translation") or ""))
 
+    if not any(c["text"].strip() for c in cues):
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
+
     if mode != "ja_only" and not any(t.strip() for t in translations):
         raise AppError(
             "NO_TRANSLATION_IN_ARCHIVE",
@@ -489,6 +506,11 @@ def reexport_from_generation(
         strip_punctuation=strip_punctuation,
         source_lang=source_lang,
     )
+    if exported_cues <= 0:
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
     try:
         actual_dest = write_srt_with_policy(
             srt_content.encode("utf-8"),
@@ -522,6 +544,12 @@ def export_verified_generation(
     staged_srt = Path(gen_dir) / srt_name
     if not _is_safe_archive_member_name(srt_name) or srt_name not in files or not staged_srt.is_file():
         raise AppError("CORRUPT_GENERATION", "正式产物目录中缺少字幕文件或校验清单不完整。")
+    saved_cues = int(manifest.get("cue_count") or 0)
+    if saved_cues <= 0:
+        raise AppError(
+            "EMPTY_ARCHIVE",
+            "该任务归档中没有可导出的有效字幕（共 0 条），未生成空字幕文件。",
+        )
     try:
         actual_dest = write_srt_with_policy(
             staged_srt.read_bytes(),
@@ -556,6 +584,7 @@ def publish_job_outputs(
     reserved_output_norms: set[str] | None = None,
     strip_punctuation: bool = False,
     source_lang: str = "",
+    on_empty_export_log: Callable[[int], None] | None = None,
 ) -> PublishedOutput:
     srt_content, records = build_srt_and_bilingual_records(
         cues,
@@ -566,6 +595,7 @@ def publish_job_outputs(
         source_lang=source_lang,
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
+    source_cues = sum(1 for r in records if str(r.get("ja") or "").strip())
     degraded_meta = (metadata or {}).get("asr_degraded_ranges")
     degraded_entries = [r for r in degraded_meta if isinstance(r, dict)] if isinstance(degraded_meta, list) else []
     degraded_count = len(degraded_entries)
@@ -612,6 +642,8 @@ def publish_job_outputs(
             srt_filename: _sha256_file(staged_srt),
             bilingual_filename: _sha256_file(staged_bilingual),
         }
+        if exported_cues <= 0 and on_empty_export_log is not None:
+            on_empty_export_log(source_cues)
         if run_log_path is not None and run_log_path.is_file():
             staged_log = stage_dir / log_filename
             write_bytes_atomic(staged_log, run_log_path.read_bytes())
@@ -628,6 +660,7 @@ def publish_job_outputs(
             "srt_filename": srt_filename,
             "bilingual_filename": bilingual_filename,
             "cue_count": exported_cues,
+            "source_cue_count": source_cues,
             "asr_degraded_count": degraded_count,
             "asr_degraded_empty_count": degraded_empty_count,
             "files": file_hashes,
@@ -645,6 +678,15 @@ def publish_job_outputs(
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+
+    if exported_cues <= 0:
+        return PublishedOutput(
+            generation_dir=final_gen_dir,
+            exported_srt_path=target_srt_path,
+            cue_count=0,
+            skipped_empty_export=True,
+            source_cue_count=source_cues,
+        )
 
     export_err = ""
     export_err_code = ""
@@ -671,4 +713,5 @@ def publish_job_outputs(
         cue_count=exported_cues,
         export_error=export_err,
         export_error_code=export_err_code,
+        source_cue_count=source_cues,
     )

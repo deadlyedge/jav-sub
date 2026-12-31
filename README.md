@@ -8,6 +8,8 @@
 
 如果 `jav-sub` 对你有帮助，欢迎点击页面右上角的 **Star** 支持一下！
 
+> **关于本 fork（`deadlyedge/jav-sub`）**：本仓库是上游 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub) 的跟进分支，现阶段目标是**为原作者提供功能更新建议**：定期合并上游 `main`（当前已合并 v1.1.22），在可运行的代码与测试上验证想法，再以 issue 讨论或 PR 的形式回馈上游。安装包下载、发布说明与使用文档仍以上游为准；fork 内尚待上游吸收的增强见 [Fork 相对上游的增强](#fork-相对上游的增强)。
+
 ![控制台操作示例：①选择视频或日文 SRT 与字幕输出，②配置翻译，③开始任务，④播放、打开文件夹或重新导出/重译](docs/images/ui-web-console.webp)
 
 *控制台操作示意（①–④ 为步骤标注，界面中的任务与进度为演示数据；点击可查看大图）。*
@@ -89,6 +91,27 @@
 | 显卡不可用或显存不足 | 关闭占显存程序并更新驱动（需 ≥ 8 GB 独立显存），见 [显卡与取消](docs/ADVANCED.md#显卡与取消) |
 | API 报错或译文不理想 | 核对 Key / Base URL 与 `/chat/completions` 支持；译文可微调风格与词表，见 [API 翻译](docs/ADVANCED.md#api-翻译) |
 | 导出失败或磁盘占用大 | 导出失败排查权限/空间后点 **重试导出**；空间占用点右上角 **存储与清理** 一键清理，见 [存储与清理](docs/ADVANCED.md#存储与清理) |
+
+---
+
+## Fork 相对上游的增强
+
+本 fork 已合并上游 v1.1.22（多卡 FIFO 调度、0 字幕导出保护、非语音循环豁免等均已包含）。以下改动尚未被上游吸收，欢迎在 [issue #43](https://github.com/jaykwok/jav-sub/issues/43) 等讨论中反馈：
+
+- **语音识别容错（#43 延伸）**：默认从「超限即中止」改为两级阈值 + **先告警、默认不中止**——告警线 `min(max(60s, 全片 5%), 全片 50%)`、硬顶 `max(600s, 30%)`，对应 `ASR_DEGRADED_MODE`（`warn` 默认 / `strict` / `off`）与 `ASR_DEGRADED_{WARN,HARD}_{SECONDS,RATIO}` 五个键。上游 v1.1.22 的 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）作为兼容预设保留：`strict` 任何未恢复空段即中止；`relaxed` 把硬顶收紧为 `min(360s, 全片 20%)`；`auto`（默认）由五个键决定。决策见 [ADR-0001](docs/adr/0001-asr-degraded-empty-policy.md)。
+- **Web 设置页「语音识别容错」**：`ASR_DEGRADED_MODE` 可在控制台 **翻译设置** 直接切换，无需改 `config.json` 或 CLI `--set`。
+- **降级可见性**：归档 `manifest.json` 记录 `asr_degraded_count` / `asr_degraded_empty_count`，任务卡显示降级徽标，点开可查看并一键复制降级区间清单。
+- **配置热重载**：外部修改 `config/config.json` 后自动重载并提示，无需重启应用。
+- **本地翻译模型切换与预下载**：`GET /api/local-models`、`POST /api/local-models/download` 与 `/download/cancel`，设置页可切换预设 / 外部 GGUF 模型（保存前校验磁盘余量、显存不足仅警告、自动关闭空闲 `llama-server`）。
+
+同步上游：
+
+```powershell
+git fetch https://github.com/jaykwok/jav-sub.git main
+git merge FETCH_HEAD
+```
+
+已知本机环境测试噪声：`uv 0.14` 下 `uv cache clean` 需要 `CACHEDIR.TAG`，会让 2 个存储清理用例在本地失败（CI 固定 `uv 0.13.7`，不阻塞合并）。
 
 ---
 

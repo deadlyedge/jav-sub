@@ -16,9 +16,13 @@ from core.errors import AppError, JobCancelledError, OutputConflictError, classi
 from core.events import AppEvent, EventBus
 from core.gpu import (
     DEFAULT_MIN_PHYSICAL_VRAM_MB,
-    GpuCoordinator,
+    GpuPoolCoordinator,
+    GpuTarget,
+    SlotFileLockGuard,
+    WorkspaceGpuLock,
+    build_gpu_inventory,
     resolve_gpu_backend_preference,
-    supports_cuda13,
+    resolve_gpu_worker_limit,
 )
 from core.hub import (
     PINNED_LLAMACPP_VERSION,
@@ -59,11 +63,17 @@ from core.store import (
     plan_batch_outputs,
 )
 from core.updater import UpdateManager
+from pipeline.dispatcher import (
+    DispatchSlot,
+    JobDispatcher,
+    finalize_unhandled_claimed_job,
+    safe_release_foreground,
+)
 from pipeline.prefetch import AudioScheduler, PrefetchCandidate
 from pipeline.publisher import (
     build_job_subtitles_payload,
+    extract_source_cues_from_archive,
     reexport_from_generation,
-    verify_generation_dir,
 )
 from pipeline.runner import PipelineRunner
 from llm.local_models import (
@@ -94,12 +104,28 @@ class WebRuntime:
         self.instance_lock = instance_lock
         self.event_bus = EventBus()
         self.settings.set_external_change_listener(self._on_settings_external_change)
-        self.gpu = GpuCoordinator(
+        init_snap = self.settings.current()
+        self.gpu_inventory = build_gpu_inventory(init_snap)
+        worker_targets = self.gpu_inventory.worker_targets(8)
+        if len(worker_targets) >= 2:
+            slot_specs: list[tuple[GpuTarget | None, int, str]] = [
+                (target, target.probe_index, f"GPU #{slot_i + 1} ({target.name})")
+                for slot_i, target in enumerate(worker_targets)
+            ]
+        elif len(worker_targets) == 1:
+            t0 = worker_targets[0]
+            slot_specs = [(t0, t0.probe_index, "")]
+        else:
+            slot_specs = [(None, 0, "")]
+
+        self.gpu = GpuPoolCoordinator(
+            slot_count=len(slot_specs),
             on_change=lambda snap: self.event_bus.publish(
                 AppEvent(kind="gpu", extra={"gpu": snap})
-            )
+            ),
         )
         peer_probe = instance_lock if instance_lock is not None else WorkspaceInstanceLock(self.paths)
+        self._peer_probe = peer_probe
         self.store = JobStore(
             self.paths.web_db_path,
             recover_interrupted=peer_probe.active_peer_count() == 0,
@@ -109,20 +135,43 @@ class WebRuntime:
             event_bus=self.event_bus,
             candidate_provider=self._prefetch_candidates,
         )
-        self.runner = PipelineRunner(
-            self.paths,
-            self.settings,
-            self.store,
-            gpu=self.gpu,
-            event_bus=self.event_bus,
-            prefetch_manager=self.prefetch,
-        )
+        self._ws_gpu_lock = WorkspaceGpuLock(self.paths)
+        self._slot_locks: list[SlotFileLockGuard] = [
+            SlotFileLockGuard(self._ws_gpu_lock, target, fallback_slot=slot_idx)
+            for slot_idx, (target, _probe_idx, _gpu_label) in enumerate(slot_specs)
+        ]
+        self._runners: list[PipelineRunner] = [
+            PipelineRunner(
+                self.paths,
+                self.settings,
+                self.store,
+                gpu=self.gpu.slot(slot_idx),
+                event_bus=self.event_bus,
+                prefetch_manager=self.prefetch,
+                gpu_index=probe_idx,
+                gpu_target=target,
+                gpu_label=gpu_label,
+                slot_lock=self._slot_locks[slot_idx],
+                has_peers_fn=self._has_workspace_peers,
+            )
+            for slot_idx, (target, probe_idx, gpu_label) in enumerate(slot_specs)
+        ]
+        self.runner = self._runners[0]
+        self._dispatch_slots: list[DispatchSlot] = [
+            DispatchSlot(
+                slot_index=slot_idx,
+                runner=self._runners[slot_idx],
+                target=slot_specs[slot_idx][0],
+                lock_guard=self._slot_locks[slot_idx],
+            )
+            for slot_idx in range(len(self._runners))
+        ]
 
         self._mutation_lock = threading.RLock()
         self._queue_cv = threading.Condition(self._mutation_lock)
         self._cancel_events: dict[str, threading.Event] = {}
         self._pausing_job_ids: set[str] = set()
-        self._active_job_id: str | None = None
+        self._active_job_ids: set[str] = set()
         self._resume_after_pause = False
         self._storage_cleaning = False
         self._archive_reads_inflight = 0
@@ -176,17 +225,57 @@ class WebRuntime:
             self.gpu,
             self.event_bus,
             can_apply=self._can_start_update,
-            evict_asr_worker=self.runner.asr_worker.shutdown,
+            evict_asr_worker=self._evict_all_asr_workers,
         )
 
-        self._worker_thread: threading.Thread | None = None
+        self._dispatcher: JobDispatcher = JobDispatcher(
+            self._dispatch_slots,
+            get_worker_limit=lambda: resolve_gpu_worker_limit(
+                len(self._dispatch_slots), self.settings.current()
+            ),
+            can_dispatch=self._can_dispatch_next,
+            has_pending=self._has_pending_queued_jobs,
+            claim_next=self._claim_next_for_slot,
+            execute_item=self._execute_claimed_on_slot,
+            on_item_done=self._on_dispatched_job_done,
+            on_claim_error=self._on_dispatch_claim_error,
+            on_slot_isolated=self._on_slot_isolated,
+            has_peers=self._has_workspace_peers,
+            stop_when_idle=False,
+            idle_poll_s=1.0,
+            lock_retry_s=0.2,
+            thread_name="job-dispatcher",
+        )
         if start_worker:
-            self._worker_thread = threading.Thread(
-                target=self._dispatch_loop,
-                name="job-dispatcher",
-                daemon=True,
-            )
-            self._worker_thread.start()
+            self._dispatcher.start()
+
+    def start_dispatcher(self) -> threading.Thread:
+        return self._dispatcher.start()
+
+    @property
+    def _worker_thread(self) -> threading.Thread | None:
+        return self._dispatcher.thread
+
+    def _has_workspace_peers(self) -> bool:
+        try:
+            return self._peer_probe.active_peer_count() > 0
+        except Exception:
+            return False
+
+    def _notify_dispatcher(self) -> None:
+        if self._dispatcher is not None:
+            self._dispatcher.notify()
+
+    @property
+    def _active_job_id(self) -> str | None:
+        return next(iter(self._active_job_ids), None)
+
+    def _evict_all_asr_workers(self) -> bool:
+        ok = True
+        for runner in self._runners:
+            if not runner.asr_worker.shutdown():
+                ok = False
+        return ok
 
     def _prefetch_candidates(self) -> list[PrefetchCandidate]:
         # Invoked on AudioScheduler's single-writer thread: never acquire `_mutation_lock`
@@ -255,7 +344,12 @@ class WebRuntime:
                 with self._mutation_lock:
                     if self._storage_cleaning:
                         raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再修改设置。")
-                return self.settings.save(updates)
+                saved = self.settings.save(updates)
+                with self._queue_cv:
+                    self._queue_cv.notify_all()
+                if self._dispatcher is not None:
+                    self._dispatcher.reset_isolated_slots()
+                return saved
         except RuntimeError as exc:
             raise AppError("STORAGE_CLEANUP_IN_PROGRESS", str(exc)) from exc
 
@@ -304,14 +398,15 @@ class WebRuntime:
         if mux_ev is not None:
             mux_ev.set()
         self.prefetch.shutdown()
-        if self._worker_thread is not None and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=4.0)
+        if self._dispatcher is not None:
+            self._dispatcher.stop(wait=True, timeout_s=4.0)
         if mux_t is not None and mux_t.is_alive():
             mux_t.join(timeout=4.0)
         storage_t = self._storage_thread
         if storage_t is not None and storage_t.is_alive():
             storage_t.join(timeout=4.0)
-        self.runner.shutdown()
+        for runner in self._runners:
+            runner.shutdown()
         try:
             self.preserved_job_ids = self.store.failed_job_ids()
         except Exception:
@@ -357,78 +452,121 @@ class WebRuntime:
                 raise AppError("STORAGE_CLEANUP_IN_PROGRESS", "正在清理存储空间，请等待完成后再更新。")
             return self.model_updater.start_update()
 
-    def _dispatch_loop(self) -> None:
-        while True:
-            with self._queue_cv:
-                if self._closed:
-                    return
-                if self._pausing_job_ids or self._storage_cleaning:
-                    self._queue_cv.wait(timeout=0.5)
-                    continue
-                try:
-                    claimed = self.store.claim_next_queued_job()
-                except Exception:
-                    logger.warning("Failed to claim next queued job; retrying shortly", exc_info=True)
-                    self._queue_cv.wait(timeout=1.0)
-                    continue
-                if claimed is None:
-                    self._queue_cv.wait(timeout=1.0)
-                    continue
-                job_id = str(claimed["job_id"])
-                cancel_ev = threading.Event()
-                self._cancel_events[job_id] = cancel_ev
-                self._active_job_id = job_id
+    def _can_dispatch_next(self) -> bool:
+        with self._queue_cv:
+            return not self._closed and not self._pausing_job_ids and not self._storage_cleaning
+
+    def _has_pending_queued_jobs(self) -> bool:
+        try:
+            return bool(self.store.list_queued_jobs(limit=1))
+        except Exception:
+            return True
+
+    def _on_dispatch_claim_error(self, _slot: DispatchSlot, _exc: BaseException) -> None:
+        logger.warning("Failed to claim next queued job; retrying shortly", exc_info=True)
+
+    def _on_slot_isolated(self, slot: DispatchSlot, reason: str) -> None:
+        self.event_bus.publish(
+            AppEvent(
+                kind="log",
+                message=f"[WARN] {slot.label} 初始化或运行发生硬件异常，已暂时隔离该显卡，队列将由其余健康显卡继续处理：{reason}",
+                level="warn",
+            )
+        )
+
+    def _claim_next_for_slot(self, _slot: DispatchSlot) -> tuple[dict[str, Any], threading.Event] | None:
+        with self._queue_cv:
+            if self._closed or self._pausing_job_ids or self._storage_cleaning:
+                return None
+            has_paused = self.store.has_paused_jobs()
+            claimed = self.store.claim_next_queued_job()
+            if claimed is None:
+                return None
+            job_id = str(claimed["job_id"])
+            cancel_ev = threading.Event()
+            self._cancel_events[job_id] = cancel_ev
+            self._active_job_ids.add(job_id)
+            try:
                 needs_audio = (
                     str(claimed.get("job_kind") or "video") == "video"
                     and not str(claimed.get("generation_dir") or "").strip()
                 )
                 self.prefetch.claim_foreground(job_id, needs_audio=needs_audio)
-                has_paused = self.store.has_paused_jobs()
-
+            except BaseException as exc:
+                self._cancel_events.pop(job_id, None)
+                self._active_job_ids.discard(job_id)
+                safe_release_foreground(self.prefetch, job_id)
+                finalize_unhandled_claimed_job(self.store, self.event_bus, claimed, exc)
+                raise
+        try:
             if not has_paused and self.prefetch.is_paused():
                 self.prefetch.resume()
+        except BaseException as exc:
+            with self._queue_cv:
+                self._cancel_events.pop(job_id, None)
+                self._active_job_ids.discard(job_id)
+            safe_release_foreground(self.prefetch, job_id)
+            finalize_unhandled_claimed_job(self.store, self.event_bus, claimed, exc)
+            raise
+        return (claimed, cancel_ev)
 
-            def _is_pause_req(jid: str = job_id) -> bool:
-                with self._mutation_lock:
-                    return jid in self._pausing_job_ids
+    def _execute_claimed_on_slot(
+        self,
+        slot: DispatchSlot,
+        item: tuple[dict[str, Any], threading.Event],
+    ) -> Any:
+        claimed, cancel_ev = item
+        job_id = str(claimed["job_id"])
 
-            res = None
+        def _is_pause_req(jid: str = job_id) -> bool:
+            with self._mutation_lock:
+                return jid in self._pausing_job_ids
+
+        return slot.runner.execute_job(
+            job_id,
+            cancel_event=cancel_ev,
+            claimed_job=claimed,
+            is_pause_requested=_is_pause_req,
+        )
+
+    def _on_dispatched_job_done(
+        self,
+        slot: DispatchSlot,
+        item: tuple[dict[str, Any], threading.Event],
+        res: Any,
+        error: BaseException | None,
+    ) -> None:
+        claimed, _cancel_ev = item
+        job_id = str(claimed["job_id"])
+        if error is not None:
+            logger.error("Unhandled error dispatching job %s on %s", job_id, slot.label, exc_info=error)
+            finalize_unhandled_claimed_job(self.store, self.event_bus, claimed, error)
+        safe_release_foreground(self.prefetch, job_id)
+        resumed_count = 0
+        resumed_rev = 0
+        should_resume = False
+        was_paused = res is not None and getattr(res, "status", "") == "paused"
+        with self._queue_cv:
+            self._cancel_events.pop(job_id, None)
+            self._pausing_job_ids.discard(job_id)
+            self._active_job_ids.discard(job_id)
+            if self._resume_after_pause and not self._pausing_job_ids:
+                self._resume_after_pause = False
+                should_resume = True
+                try:
+                    resumed_count, resumed_rev = self.store.resume_all()
+                except Exception:
+                    logger.warning("Failed to execute deferred resume_all", exc_info=True)
+                self._queue_cv.notify_all()
+        if was_paused and not should_resume:
             try:
-                res = self.runner.execute_job(
-                    job_id,
-                    cancel_event=cancel_ev,
-                    claimed_job=claimed,
-                    is_pause_requested=_is_pause_req,
-                )
+                slot.runner.asr_worker.shutdown()
             except Exception:
-                logger.exception("Unhandled error dispatching job %s", job_id)
-            finally:
-                self.prefetch.release_foreground(job_id)
-                resumed_count = 0
-                resumed_rev = 0
-                should_resume = False
-                was_paused = res is not None and res.status == "paused"
-                with self._queue_cv:
-                    self._cancel_events.pop(job_id, None)
-                    self._pausing_job_ids.discard(job_id)
-                    if self._active_job_id == job_id:
-                        self._active_job_id = None
-                    if self._resume_after_pause and not self._pausing_job_ids:
-                        self._resume_after_pause = False
-                        should_resume = True
-                        try:
-                            resumed_count, resumed_rev = self.store.resume_all()
-                        except Exception:
-                            logger.warning("Failed to execute deferred resume_all", exc_info=True)
-                        self._queue_cv.notify_all()
-                if was_paused and not should_resume:
-                    try:
-                        self.runner.asr_worker.shutdown()
-                    except Exception:
-                        logger.debug("ASR worker shutdown during pause ignored", exc_info=True)
-                if resumed_count > 0:
-                    self._publish_queue_resync(resumed_rev, stage="resumed_all")
-                    self.prefetch.resume()
+                logger.debug("ASR worker shutdown during pause ignored", exc_info=True)
+        if resumed_count > 0:
+            self._publish_queue_resync(resumed_rev, stage="resumed_all")
+            self.prefetch.resume()
+        self._notify_dispatcher()
 
     def submit_jobs(self, requests: list[NewJobRequest]) -> tuple[list[str], int]:
         with self._queue_cv:
@@ -440,9 +578,11 @@ class WebRuntime:
                 raise AppError("MODEL_UPDATE_IN_PROGRESS", "正在更新语音识别模型，请等待完成后再提交任务。")
             force_paused: bool | None = True if (self._pausing_job_ids and not self._resume_after_pause) else None
             all_ids, new_ids, rev = self.store.submit_batch(requests, paused=force_paused)
-            active_now = self._active_job_id is not None
+            active_now = bool(self._active_job_ids)
             if new_ids:
                 self._queue_cv.notify_all()
+        if new_ids:
+            self._notify_dispatcher()
         if new_ids and active_now and self._worker_thread is not None:
             self.prefetch.update_queue()
         if len(new_ids) > 20:
@@ -988,8 +1128,9 @@ class WebRuntime:
             if job["status"] != "done":
                 raise AppError("JOB_NOT_DONE", "仅已完成的任务支持从归档重新翻译。")
             gen_str = str(job.get("generation_dir") or "").strip()
-            if not gen_str or verify_generation_dir(Path(gen_str)) is None:
+            if not gen_str:
                 raise AppError("CORRUPT_GENERATION", "该任务内部归档已被清理或校验失败，无法重新翻译。")
+            extract_source_cues_from_archive(Path(gen_str))
 
         orig_mode = str(job["mode"])
         eff_mode = str(mode or "").strip()
@@ -1092,8 +1233,9 @@ class WebRuntime:
             )
             if updated is None:
                 raise KeyError(job_id)
-            active_now = self._active_job_id is not None
+            active_now = bool(self._active_job_ids)
             self._queue_cv.notify_all()
+        self._notify_dispatcher()
         if active_now and self._worker_thread is not None:
             self.prefetch.update_queue()
         self.event_bus.publish(
@@ -1114,13 +1256,14 @@ class WebRuntime:
         with self._queue_cv:
             self._resume_after_pause = False
             running_ids, queued_cnt, rev = self.store.pause_all()
-            if self._active_job_id is not None and self._active_job_id in running_ids:
-                self._pausing_job_ids.add(self._active_job_id)
-                ev = self._cancel_events.get(self._active_job_id)
-                if ev is not None:
-                    ev.set()
+            for rid in running_ids:
+                if rid in self._active_job_ids:
+                    self._pausing_job_ids.add(rid)
+                    ev = self._cancel_events.get(rid)
+                    if ev is not None:
+                        ev.set()
             pausing_now = bool(self._pausing_job_ids)
-            remote_running = any(rid != self._active_job_id for rid in running_ids)
+            remote_running = any(rid not in self._active_job_ids for rid in running_ids)
         self.prefetch.pause()
         if queued_cnt > 0 or pausing_now:
             self._publish_queue_resync(rev, stage="paused_all")
@@ -1150,6 +1293,7 @@ class WebRuntime:
                 self._resume_after_pause = True
             self._queue_cv.notify_all()
             pausing_now = bool(self._pausing_job_ids) and not self._resume_after_pause
+        self._notify_dispatcher()
         if not pausing_now:
             self.prefetch.resume()
         if resumed > 0:
@@ -1166,7 +1310,7 @@ class WebRuntime:
             updated = self.store.move_job_next(job_id)
             if updated is None:
                 raise KeyError(job_id)
-            active_now = self._active_job_id is not None
+            active_now = bool(self._active_job_ids)
         self.prefetch.mark_moved_next(job_id)
         if active_now and self._worker_thread is not None:
             self.prefetch.update_queue()
@@ -1192,7 +1336,7 @@ class WebRuntime:
                 action, updated = ("delete", None)
                 deleted, new_rev = self.store.delete_job(job_id)
                 is_active_branch = False
-            active_now = self._active_job_id is not None
+            active_now = bool(self._active_job_ids)
             should_resume_prefetch = (
                 is_active_branch
                 and not self._closed
@@ -1255,7 +1399,7 @@ class WebRuntime:
             return (False, "正在清理存储空间，请等待当前清理完成。")
         if self._archive_reads_inflight > 0:
             return (False, "正在读取或导出任务归档，请稍后再清理。")
-        if self._active_job_id is not None or self._pausing_job_ids or self.store.has_inflight_jobs():
+        if self._active_job_ids or self._pausing_job_ids or self.store.has_inflight_jobs():
             return (False, "队列中仍有运行中或排队中的任务，请等待完成或先点击「全部暂停」后再清理。")
         if self.prefetch.has_active_workers():
             return (False, "后台音频预提取正在退出，请稍后再清理。")
@@ -1341,9 +1485,9 @@ class WebRuntime:
             with maint_lock.exclusive_maintenance(timeout_s=1.0):
                 if "asr_cache" in categories or model_item_ids:
                     try:
-                        self.runner.asr_worker.shutdown()
+                        self._evict_all_asr_workers()
                     except Exception:
-                        logger.debug("Evicting idle ASR worker before storage cleanup failed", exc_info=True)
+                        logger.debug("Evicting idle ASR workers before storage cleanup failed", exc_info=True)
                 snap = self.settings.reload()
                 prot = self._build_storage_protection(snap)
                 result = clean_storage(
@@ -1379,6 +1523,7 @@ class WebRuntime:
                     and not self.store.has_paused_jobs()
                 )
                 self._queue_cv.notify_all()
+            self._notify_dispatcher()
             if should_resume_prefetch:
                 self.prefetch.resume()
             self.event_bus.publish(AppEvent(kind="storage", stage="finished", extra={"storage": status}))
@@ -1615,9 +1760,8 @@ class WebRuntime:
             "warning": "",
         }
         if include_cuda_probe:
-            gpus = probed_gpus
-            min_asr = int(snap.get("GPU_MIN_PHYSICAL_VRAM_MB", DEFAULT_MIN_PHYSICAL_VRAM_MB))
-            if not gpus:
+            inventory = build_gpu_inventory(snap, gpus=probed_gpus)
+            if not inventory.detected:
                 if pref == "cuda":
                     warn_msg = "未检测到 NVIDIA CUDA 显卡（程序不支持 CPU 回退），请检查驱动。"
                 elif pref == "vulkan":
@@ -1630,43 +1774,40 @@ class WebRuntime:
                     "backend": spec.backend,
                     "warning": warn_msg,
                 }
+            elif inventory.primary is None:
+                g0 = inventory.detected[0]
+                cuda_info = {
+                    "checked": True,
+                    "ok": False,
+                    "backend": g0.backend,
+                    "device": g0.name,
+                    "total_mb": g0.total_mb,
+                    "warning": inventory.ineligible_reason,
+                }
             else:
-                g0 = gpus[0]
-                if pref == "cuda" and g0.backend == "cuda" and not supports_cuda13(g0):
-                    cap_label = g0.compute_cap or "未知"
-                    cuda_info = {
-                        "checked": True,
-                        "ok": False,
-                        "backend": g0.backend,
-                        "device": g0.name,
-                        "total_mb": g0.total_mb,
-                        "warning": f"显卡 {g0.name}（计算能力 {cap_label}）不支持 CUDA 13；请将 GPU_BACKEND 设为 auto 或 vulkan 以自动使用 Vulkan 后端。",
-                    }
-                elif g0.total_mb < min_asr:
-                    cuda_info = {
-                        "checked": True,
-                        "ok": False,
-                        "backend": g0.backend,
-                        "device": g0.name,
-                        "total_mb": g0.total_mb,
-                        "warning": f"显卡 {g0.name} ({g0.total_mb} MB) 低于最低显存要求 ({min_asr} MB，需 ≥ 8 GB 显存)。",
-                    }
-                elif use_local_llm and g0.total_mb < DEFAULT_MIN_PHYSICAL_VRAM_MB:
+                primary = inventory.primary
+                if use_local_llm and primary.total_mb < DEFAULT_MIN_PHYSICAL_VRAM_MB:
                     cuda_info = {
                         "checked": True,
                         "ok": True,
-                        "backend": g0.backend,
-                        "device": g0.name,
-                        "total_mb": g0.total_mb,
-                        "warning": f"当前显卡 {g0.name} ({g0.total_mb} MB) 小于 8 GB，本地 7B 翻译可能显存不足，建议改用 API 翻译或仅日文模式。",
+                        "backend": primary.backend,
+                        "device": primary.name,
+                        "total_mb": primary.total_mb,
+                        "gpu_count": len(inventory.detected),
+                        "eligible_count": len(inventory.eligible),
+                        "parallel_gpu_workers": resolve_gpu_worker_limit(len(inventory.eligible), snap),
+                        "warning": f"当前显卡 {primary.name} ({primary.total_mb} MB) 小于 8 GB，本地 7B 翻译可能显存不足，建议改用 API 翻译或仅日文模式。",
                     }
                 else:
                     cuda_info = {
                         "checked": True,
                         "ok": True,
-                        "backend": g0.backend,
-                        "device": g0.name,
-                        "total_mb": g0.total_mb,
+                        "backend": primary.backend,
+                        "device": primary.name,
+                        "total_mb": primary.total_mb,
+                        "gpu_count": len(inventory.detected),
+                        "eligible_count": len(inventory.eligible),
+                        "parallel_gpu_workers": resolve_gpu_worker_limit(len(inventory.eligible), snap),
                         "warning": "",
                     }
 

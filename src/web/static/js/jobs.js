@@ -185,7 +185,9 @@ export function computeJobsSummary(jobs) {
   parts.push(`共 ${list.length} 项`);
 
   let windowTitle = 'jav-sub';
-  if (runningJob) {
+  if (running > 1) {
+    windowTitle = `(${running} 运行中 · ${finished}/${list.length}) jav-sub`;
+  } else if (runningJob) {
     const pct = Math.round(Math.max(0, Math.min(100, Number(runningJob.progress || 0))));
     const currentIdx = Math.min(list.length, finished + 1);
     windowTitle = `(${pct}% · ${currentIdx}/${list.length}) jav-sub`;
@@ -561,6 +563,11 @@ function populateJobActions(
   actionsEl.textContent = '';
 
   if (job.status === 'done') {
+    const isZeroCues =
+      job.subtitle_cue_count !== null &&
+      job.subtitle_cue_count !== undefined &&
+      Number(job.subtitle_cue_count) === 0;
+    const hideMoreForEmpty = isZeroCues && !job.archive_has_source;
     if (!isSrtSourceJob(job)) {
       const btnPlay = makeBtn('播放', 'btn-secondary', async () => {
         try {
@@ -578,15 +585,18 @@ function populateJobActions(
         showToast(err.message, 'error');
       }
     });
-    const btnMore = makeBtn('···', 'btn-secondary job-more-btn', (ev) => {
-      ev.stopPropagation();
-      openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate });
-    });
-    btnMore.title = '重新导出或重新翻译';
-    btnMore.setAttribute('aria-label', '更多操作');
-    btnMore.setAttribute('aria-haspopup', 'menu');
-    btnMore.setAttribute('aria-expanded', 'false');
-    actionsEl.append(btnFolder, btnMore);
+    actionsEl.appendChild(btnFolder);
+    if (!hideMoreForEmpty) {
+      const btnMore = makeBtn('···', 'btn-secondary job-more-btn', (ev) => {
+        ev.stopPropagation();
+        openJobMoreMenu(btnMore, job, { onRefreshNeeded, onOpenSaveAs, onOpenMux, onRetranslate });
+      });
+      btnMore.title = '重新导出或重新翻译';
+      btnMore.setAttribute('aria-label', '更多操作');
+      btnMore.setAttribute('aria-haspopup', 'menu');
+      btnMore.setAttribute('aria-expanded', 'false');
+      actionsEl.appendChild(btnMore);
+    }
   }
 
   if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'export_failed') {
@@ -739,8 +749,16 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     if (isError) {
       detailText = job.error || '处理失败';
     } else if (job.status === 'done') {
-      const cues = job.subtitle_cue_count !== null && job.subtitle_cue_count !== undefined ? ` · 共 ${job.subtitle_cue_count} 条字幕` : '';
-      detailText = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
+      const hasCount = job.subtitle_cue_count !== null && job.subtitle_cue_count !== undefined;
+      if (hasCount && Number(job.subtitle_cue_count) === 0) {
+        const emptyHint = job.archive_has_source
+          ? '当前模式无可导出字幕，未生成字幕文件'
+          : '未检测到有效对白，未生成字幕文件';
+        detailText = `已完成 · ${emptyHint} · 耗时 ${formatDuration(job.duration_s)}`;
+      } else {
+        const cues = hasCount ? ` · 共 ${job.subtitle_cue_count} 条字幕` : '';
+        detailText = `已完成${cues} · 耗时 ${formatDuration(job.duration_s)}`;
+      }
     } else if (job.status === 'cancelling') {
       detailText = '正在安全停止当前阶段...';
     } else if (job.status === 'paused') {
@@ -756,7 +774,13 @@ export function renderJobsView(state, onRefreshNeeded, handlers = {}) {
     const isFirstPending = job.id === firstPendingId;
     const srtSrc = isSrtSourceJob(job);
     const audioSrc = isAudioSourceJob(job);
-    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.generation_id ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}`;
+    const zeroCuesFlag =
+      job.subtitle_cue_count !== null &&
+      job.subtitle_cue_count !== undefined &&
+      Number(job.subtitle_cue_count) === 0
+        ? '0'
+        : '1';
+    const actionKey = `${job.status}:${isFirstPending ? '1' : '0'}:${job.mode || ''}:${job.target_lang || ''}:${job.archive_available ? '1' : '0'}:${job.archive_has_translation ? '1' : '0'}:${job.archive_has_source ? '1' : '0'}:${job.generation_id ? '1' : '0'}:${srtSrc ? '1' : '0'}:${audioSrc ? '1' : '0'}:${zeroCuesFlag}`;
     const degraded = computeDegradedBadge(job);
     const renderKey = `${titlePath}\u0000${titleText}\u0000${metaLabel}\u0000${job.status}\u0000${pct}\u0000${isIndeterminate ? '1' : '0'}\u0000${barTone}\u0000${isError ? '1' : '0'}\u0000${detailText}\u0000${actionKey}`;
 

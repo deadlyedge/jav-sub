@@ -989,6 +989,141 @@ def test_browser_e2e_interactive_clicks_sse_and_updater(
                     assert await _eval("document.querySelectorAll('.toast-item.error').length") == 0
                     assert (rescue_dir / "sample-export-fail.srt").is_file()
 
+                    # Issue #41 E2E: 0-cue done card explains no empty SRT was written and hides `···` menu button.
+                    silent_vid = tmp_path / "sample-zero-cues.mp4"
+                    silent_vid.write_bytes(b"fake-silent-video")
+                    z_ids, _, _ = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=silent_vid,
+                                output_dir="",
+                                mode="zh",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ]
+                    )
+                    z_jid = z_ids[0]
+                    z_started = rt_e2e.store.start_run(z_jid)
+                    assert z_started is not None
+                    z_pub = pub_mod.publish_job_outputs(
+                        ws,
+                        job_id=z_jid,
+                        run_id=str(z_started["run_id"]),
+                        video_path=silent_vid,
+                        target_srt_path=tmp_path / "sample-zero-cues.srt",
+                        mode="zh",
+                        target_lang="简体中文",
+                        cues=[],
+                        translations=None,
+                        run_log_path=None,
+                    )
+                    assert z_pub.skipped_empty_export is True
+                    assert not (tmp_path / "sample-zero-cues.srt").exists()
+                    z_job = rt_e2e.store.finish_run(
+                        z_jid,
+                        str(z_started["run_id"]),
+                        status="done",
+                        subtitle_cue_count=0,
+                        duration_s=12.3,
+                        generation_dir=str(z_pub.generation_dir),
+                    )
+                    assert z_job is not None
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=z_jid,
+                            run_id=str(z_job["run_id"]),
+                            stage="done",
+                            label="已完成",
+                            percent=100.0,
+                            revision=int(z_job["revision"]),
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": z_job},
+                        )
+                    )
+                    for _ in range(40):
+                        z_detail = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{z_jid}\"] .job-detail')?.textContent || ''"
+                        )
+                        if "未检测到有效对白，未生成字幕文件" in str(z_detail):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert "未检测到有效对白，未生成字幕文件" in str(z_detail)
+                    assert await _eval(
+                        f"document.querySelector('.job-card[data-job-id=\"{z_jid}\"] .job-more-btn') === null"
+                    ) is True
+                    assert await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{z_jid}\"] .job-actions button'))"
+                        ".map(b => b.textContent)"
+                    ) == ["播放", "打开文件夹", "删除"]
+
+                    # Has-source but 0-exported card MUST retain `···` menu for original export / retranslate.
+                    stripped_vid = tmp_path / "sample-zero-export-with-source.mp4"
+                    stripped_vid.write_bytes(b"fake-stripped-video")
+                    zs_ids, _, _ = rt_e2e.store.submit_batch(
+                        [
+                            NewJobRequest(
+                                video_path=stripped_vid,
+                                output_dir="",
+                                mode="zh",
+                                target_lang="简体中文",
+                                backend="llamacpp",
+                            )
+                        ]
+                    )
+                    zs_jid = zs_ids[0]
+                    zs_started = rt_e2e.store.start_run(zs_jid)
+                    assert zs_started is not None
+                    zs_pub = pub_mod.publish_job_outputs(
+                        ws,
+                        job_id=zs_jid,
+                        run_id=str(zs_started["run_id"]),
+                        video_path=stripped_vid,
+                        target_srt_path=tmp_path / "sample-zero-export-with-source.srt",
+                        mode="zh",
+                        target_lang="简体中文",
+                        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "おはよう"}],
+                        translations=["……"],
+                        run_log_path=None,
+                        strip_punctuation=True,
+                    )
+                    assert zs_pub.skipped_empty_export is True and zs_pub.source_cue_count == 1
+                    zs_job = rt_e2e.store.finish_run(
+                        zs_jid,
+                        str(zs_started["run_id"]),
+                        status="done",
+                        subtitle_cue_count=0,
+                        duration_s=8.4,
+                        generation_dir=str(zs_pub.generation_dir),
+                    )
+                    assert zs_job is not None and zs_job["archive_has_source"] is True
+                    rt_e2e.event_bus.publish(
+                        AppEvent(
+                            kind="job",
+                            job_id=zs_jid,
+                            run_id=str(zs_job["run_id"]),
+                            stage="done",
+                            label="已完成",
+                            percent=100.0,
+                            revision=int(zs_job["revision"]),
+                            epoch=rt_e2e.store.epoch,
+                            extra={"job": zs_job},
+                        )
+                    )
+                    for _ in range(40):
+                        zs_detail = await _eval(
+                            f"document.querySelector('.job-card[data-job-id=\"{zs_jid}\"] .job-detail')?.textContent || ''"
+                        )
+                        if "当前模式无可导出字幕，未生成字幕文件" in str(zs_detail):
+                            break
+                        await asyncio.sleep(0.05)
+                    assert "当前模式无可导出字幕，未生成字幕文件" in str(zs_detail)
+                    assert await _eval(
+                        f"Array.from(document.querySelectorAll('.job-card[data-job-id=\"{zs_jid}\"] .job-actions button'))"
+                        ".map(b => b.textContent)"
+                    ) == ["播放", "打开文件夹", "···", "删除"]
+
                     await _eval("document.getElementById('btn-update-trigger').click()")
                     await asyncio.sleep(0.2)
                     await _eval("document.getElementById('btn-update-check').click()")

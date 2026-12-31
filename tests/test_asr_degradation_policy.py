@@ -9,10 +9,20 @@ from asr.degradation import (
     MODE_OFF,
     MODE_STRICT,
     MODE_WARN,
+    TOLERANCE_AUTO,
+    TOLERANCE_RELAXED,
+    TOLERANCE_STRICT,
     DegradationPolicy,
     compute_hard_cap_s,
     compute_warn_line_s,
+    policy_from_snapshot,
 )
+from core.settings import ConfigSnapshot
+
+
+def _snapshot(**values: str) -> ConfigSnapshot:
+    """Build a raw config snapshot without touching disk (mirrors SettingsManager.current())."""
+    return ConfigSnapshot(raw=dict(values), resolved=dict(values))
 
 
 def test_warn_line_scales_with_film_length_and_clamps_short_clips() -> None:
@@ -72,3 +82,66 @@ def test_off_mode_never_warns_or_aborts() -> None:
 def test_chunks_without_new_empty_ranges_do_not_trigger_decisions() -> None:
     policy = DegradationPolicy(mode=MODE_STRICT, warn_line_s=60.0, hard_cap_s=600.0)
     assert policy.evaluate(999.0, has_new_empty=False).action == ACTION_NONE
+
+
+def test_tolerance_preset_strict_aborts_on_any_unresolved_empty() -> None:
+    policy = policy_from_snapshot(
+        _snapshot(ASR_DEGRADED_TOLERANCE=TOLERANCE_STRICT),
+        total_duration_s=3600.0,
+    )
+    assert policy.mode == MODE_STRICT
+    assert policy.warn_line_s == 0.0
+    assert policy.evaluate(1.0, has_new_empty=True).action == ACTION_ABORT
+
+
+def test_tolerance_preset_relaxed_caps_hard_cap_at_min_360s_or_20_percent() -> None:
+    # 20min film: 20% = 240s beats the 360s ceiling -> hard cap 240s; warn line stays at the fork default 60s.
+    short = policy_from_snapshot(
+        _snapshot(ASR_DEGRADED_TOLERANCE=TOLERANCE_RELAXED),
+        total_duration_s=1200.0,
+    )
+    assert short.mode == MODE_WARN
+    assert short.warn_line_s == 60.0
+    assert short.hard_cap_s == 240.0
+    assert short.evaluate(100.0, has_new_empty=True).action == ACTION_WARN
+    assert short.evaluate(241.0, has_new_empty=True).action == ACTION_ABORT
+
+    # 2h film: 20% = 1440s, so the 360s ceiling wins.
+    long = policy_from_snapshot(
+        _snapshot(ASR_DEGRADED_TOLERANCE=TOLERANCE_RELAXED),
+        total_duration_s=7200.0,
+    )
+    assert long.warn_line_s == 360.0
+    assert long.hard_cap_s == 360.0
+
+    # 10min film: 20% = 120s wins over the 360s ceiling; tolerance values are case-insensitive.
+    clip = policy_from_snapshot(
+        _snapshot(ASR_DEGRADED_TOLERANCE="Relaxed"),
+        total_duration_s=600.0,
+    )
+    assert clip.hard_cap_s == 120.0
+
+
+def test_tolerance_auto_defers_to_the_five_keys_and_defaults_to_warn() -> None:
+    default = policy_from_snapshot(_snapshot(), total_duration_s=3600.0)
+    assert default.mode == MODE_WARN
+    assert default.warn_line_s == 180.0
+    assert default.hard_cap_s == 1080.0
+    assert default.evaluate(200.0, has_new_empty=True).action == ACTION_WARN
+    assert default.evaluate(200.0, has_new_empty=False).action == ACTION_NONE
+
+    custom = policy_from_snapshot(
+        _snapshot(
+            ASR_DEGRADED_TOLERANCE=TOLERANCE_AUTO,
+            ASR_DEGRADED_MODE=MODE_OFF,
+            ASR_DEGRADED_WARN_SECONDS="10",
+            ASR_DEGRADED_WARN_RATIO="0",
+            ASR_DEGRADED_HARD_SECONDS="20",
+            ASR_DEGRADED_HARD_RATIO="0",
+        ),
+        total_duration_s=100.0,
+    )
+    assert custom.mode == MODE_OFF
+    assert custom.warn_line_s == 10.0
+    assert custom.hard_cap_s == 20.0
+    assert custom.evaluate(999.0, has_new_empty=True).action == ACTION_NONE

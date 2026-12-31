@@ -155,6 +155,7 @@ _FATAL_CUDA_PATTERNS: tuple[str, ...] = (
     "显存不足：",
     "ggml cuda 设备不可用",
     "ggml gpu 设备不可用",
+    "已禁用设备回退",
     "无法初始化 ggml cuda",
     "无法初始化 ggml",
     "cuda graph compute failed",

@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import httpx
 
@@ -18,9 +18,11 @@ from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit
 from core.gpu import (
     GpuCoordinator,
     GpuDeviceInfo,
+    GpuTarget,
     allow_all_vulkan_discrete_devices,
     ggml_device_to_gpu_info,
     terminate_process_tree,
+    validate_vulkan_device_identity,
 )
 from core.hub import (
     REQUIRED_BASE_GGML_DLLS,
@@ -70,7 +72,13 @@ def _has_ggml_shared_libs(runtime_dir: Path) -> bool:
     return any((runtime_dir / name).is_file() for name in ("libllama.so", "libllama.dylib"))
 
 
-def _resolve_live_vulkan_gpu(server_exe: Path, snapshot: ConfigSnapshot) -> GpuDeviceInfo:
+def _resolve_live_vulkan_gpu(
+    server_exe: Path,
+    snapshot: ConfigSnapshot,
+    *,
+    gpu_index: int = 0,
+    gpu_target: GpuTarget | None = None,
+) -> GpuDeviceInfo:
     """Resolve the active discrete Vulkan GPU via live ggml probe so server and VRAM planner share one device."""
     rt_dir = server_exe.parent
     if not _has_ggml_shared_libs(rt_dir):
@@ -87,7 +95,36 @@ def _resolve_live_vulkan_gpu(server_exe: Path, snapshot: ConfigSnapshot) -> GpuD
         raise FatalCudaError(
             "未检测到可用的 Vulkan 独立显卡（已禁用核显与 CPU 回退），请检查显卡与驱动。"
         )
-    return ggml_device_to_gpu_info(discrete_devs[0], index=0)
+    req_name = str(gpu_target.runtime_name).strip() if gpu_target is not None else ""
+    chosen: dict[str, Any] | None = None
+    chosen_idx = 0
+    if req_name:
+        wanted = req_name.upper()
+        for pos, cand in enumerate(discrete_devs):
+            if str(cand.get("name") or "").upper() == wanted:
+                chosen = cand
+                chosen_idx = pos
+                break
+        if chosen is None:
+            avail = ", ".join(str(c.get("name") or "") for c in discrete_devs)
+            raise FatalCudaError(
+                f"请求的 Vulkan 独立显卡 {req_name} 不可用（可用设备：{avail}，已禁用设备回退）。"
+            )
+    else:
+        idx = int(gpu_target.device_index) if gpu_target is not None else int(gpu_index)
+        if idx < 0 or idx >= len(discrete_devs):
+            raise FatalCudaError(
+                f"请求的 Vulkan 独立显卡编号 {idx} 超出可用数量（共 {len(discrete_devs)} 张）。"
+            )
+        chosen = discrete_devs[idx]
+        chosen_idx = idx
+    if gpu_target is not None and (gpu_target.name or gpu_target.total_mb > 0):
+        validate_vulkan_device_identity(
+            chosen,
+            expected_name=gpu_target.name,
+            expected_total_mb=gpu_target.total_mb,
+        )
+    return ggml_device_to_gpu_info(chosen, index=chosen_idx)
 
 
 @dataclass(frozen=True)
@@ -100,9 +137,20 @@ class LocalServerEndpoint:
 class LlamaServerManager:
     """Starts, retires, and stops the managed local CUDA/Vulkan `llama-server` per translation job."""
 
-    def __init__(self, paths: WorkspacePaths, gpu: GpuCoordinator) -> None:
+    def __init__(
+        self,
+        paths: WorkspacePaths,
+        gpu: GpuCoordinator,
+        *,
+        gpu_index: int = 0,
+        gpu_target: GpuTarget | None = None,
+    ) -> None:
         self.paths = paths
         self.gpu = gpu
+        self.gpu_target = gpu_target
+        self.gpu_index = (
+            max(0, int(gpu_target.probe_index)) if gpu_target is not None else max(0, int(gpu_index))
+        )
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self.gpu.register_evict_hook("llm", self.shutdown)
@@ -176,11 +224,22 @@ class LlamaServerManager:
         if cancel_event is not None and cancel_event.is_set():
             raise JobCancelledError("任务已取消")
 
-        live_vk_gpu = _resolve_live_vulkan_gpu(server_exe, snapshot) if is_vulkan else None
+        live_vk_gpu = (
+            _resolve_live_vulkan_gpu(
+                server_exe,
+                snapshot,
+                gpu_index=self.gpu_index,
+                gpu_target=self.gpu_target,
+            )
+            if is_vulkan
+            else None
+        )
         plan = plan_llama_vram(
             model_path,
             snapshot,
             device=live_vk_gpu if (live_vk_gpu is not None and live_vk_gpu.total_mb > 0) else None,
+            gpu_index=self.gpu_index,
+            gpu_target=self.gpu_target,
         )
         spec = runtime_spec_for_backend("vulkan" if is_vulkan else "cuda")
         port = _pick_ephemeral_port()
@@ -215,7 +274,12 @@ class LlamaServerManager:
             # Always bind the exact chosen CUDA GPU (even index 0) so multi-GPU hosts never layer-split onto another card.
             if "-sm" not in cmd:
                 cmd.extend(["-sm", "none"])
-            cmd.extend(["-dev", f"CUDA{plan.gpu_index}"])
+            cuda_dev = (
+                plan.runtime_name
+                or (self.gpu_target.runtime_name if self.gpu_target is not None else "")
+                or f"CUDA{plan.gpu_index}"
+            )
+            cmd.extend(["-dev", cuda_dev])
 
         env = dict(os.environ)
         env["LLAMA_ARG_FIT"] = "off"
@@ -227,7 +291,12 @@ class LlamaServerManager:
             on_status("正在加载本地翻译模型，请稍候...")
 
         self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self.paths.logs_dir / "llamacpp_server.log"
+        log_name = (
+            f"llamacpp_server_gpu{self.gpu_index}.log"
+            if self.gpu_index > 0
+            else "llamacpp_server.log"
+        )
+        log_path = self.paths.logs_dir / log_name
         log_mode = "a"
         try:
             if log_path.is_file() and log_path.stat().st_size > _MAX_SERVER_LOG_BYTES:

@@ -1854,16 +1854,248 @@ def test_publish_archive_records_degraded_summary_and_peek_reads_it(tmp_path: Pa
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["asr_degraded_count"] == 2
     assert manifest["asr_degraded_empty_count"] == 1
-    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 2, 1)
+    assert manifest["source_cue_count"] == 1
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 2, 1)
 
     # Legacy manifest (written before this change) reads as zero counts.
     manifest.pop("asr_degraded_count")
     manifest.pop("asr_degraded_empty_count")
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 0, 0)
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 0, 0)
 
     # Malformed counter values are tolerated as zero.
     manifest["asr_degraded_count"] = "3"
     manifest["asr_degraded_empty_count"] = True
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 0, 0)
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, True, 0, 0)
+
+
+def test_zero_dialogue_skips_empty_srt_and_guards_archive_reexport_mux_and_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fastapi.testclient import TestClient
+
+    import cli as cli_mod
+    from core.errors import AppError
+    from core.events import EventBus
+    from core.media import AudioStreamInfo, MediaProbeInfo
+    from core.mux import prepare_mux_tracks_from_generation
+    from core.store import JobStore, NewJobRequest
+    from pipeline import publisher as pub_mod
+    from pipeline import runner as runner_mod
+    from web.app import create_app
+
+    ws = WorkspacePaths(tmp_path / "zero_cue_ws")
+    ws.ensure_runtime_dirs()
+
+    # 1. Direct `publish_job_outputs` with 0 cues skips writing target `.srt` and preserves any existing file.
+    vid_keep = tmp_path / "sample-existing.mp4"
+    vid_keep.write_bytes(b"fake-mp4")
+    existing_srt = tmp_path / "sample-existing.srt"
+    existing_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n已有字幕\n", encoding="utf-8")
+
+    pub_keep = pub_mod.publish_job_outputs(
+        ws,
+        job_id="job-keep",
+        run_id="run-keep",
+        video_path=vid_keep,
+        target_srt_path=existing_srt,
+        mode="zh",
+        target_lang="简体中文",
+        cues=[],
+        translations=None,
+        run_log_path=None,
+    )
+    assert pub_keep.skipped_empty_export is True
+    assert pub_keep.cue_count == 0
+    assert pub_keep.export_error == ""
+    assert existing_srt.read_text(encoding="utf-8") == "1\n00:00:00,000 --> 00:00:01,000\n已有字幕\n"
+    assert pub_mod.verify_generation_dir(pub_keep.generation_dir) is not None
+
+    # 2. Manual reexport / verified export / MKV mux all refuse 0-source archives with `EMPTY_ARCHIVE` across all modes.
+    for mode_arg in ("ja_only", "zh", "bilingual"):
+        with pytest.raises(AppError) as re_err:
+            pub_mod.reexport_from_generation(
+                pub_keep.generation_dir,
+                mode=mode_arg,
+                target_srt_path=tmp_path / f"re_{mode_arg}.srt",
+            )
+        assert re_err.value.code == "EMPTY_ARCHIVE"
+        assert not (tmp_path / f"re_{mode_arg}.srt").exists()
+
+    with pytest.raises(AppError) as ev_err:
+        pub_mod.export_verified_generation(pub_keep.generation_dir, tmp_path / "re_verified.srt")
+    assert ev_err.value.code == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "re_verified.srt").exists()
+
+    with pytest.raises(AppError) as mux_err:
+        prepare_mux_tracks_from_generation(ws, pub_keep.generation_dir, mode="ja_only")
+    assert mux_err.value.code == "EMPTY_ARCHIVE"
+
+    # 3. Full `PipelineRunner.execute_job` on a music-only video (0 ASR segments):
+    #    completes as `done`, leaves no 0-byte `.srt`, logs clear notice in BOTH live & archived `.run.log`.
+    vid_silent = tmp_path / "sample-silent.mp4"
+    vid_silent.write_bytes(b"fake-silent-mp4")
+    silent_srt = tmp_path / "sample-silent.srt"
+
+    aud = AudioStreamInfo(stream_index=1, audio_ordinal=0, language="jpn", duration_s=12.0)
+    monkeypatch.setattr(
+        runner_mod,
+        "probe_media_info",
+        lambda *_a, **_kw: MediaProbeInfo(
+            duration_s=12.0,
+            audio_streams=(aud,),
+            selected_audio=aud,
+            format_name="mov,mp4,m4a,3gp,3g2,mj2",
+            has_video_stream=True,
+        ),
+    )
+
+    def _fake_extract(_v: Path, out_wav: Path, **_kw: Any) -> Path:
+        import wave
+
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 16000)
+        return out_wav
+
+    monkeypatch.setattr(runner_mod, "extract_audio_16k_wav", _fake_extract)
+
+    settings = SettingsManager(ws)
+    store = JobStore(ws.web_db_path)
+    bus = EventBus()
+    logs: list[str] = []
+    bus.subscribe_sync(lambda ev: logs.append(ev.message) if ev.kind == "log" and ev.message else None)
+    runner = runner_mod.PipelineRunner(ws, settings, store, event_bus=bus)
+    monkeypatch.setattr(runner.asr_worker, "transcribe_chunks", lambda *_a, **_kw: [])
+
+    ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_silent, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    jid = ids[0]
+    res = runner.execute_job(jid)
+    assert res is not None
+    assert res.status == "done"
+    assert res.cue_count == 0
+    assert res.srt_path == ""
+    assert not silent_srt.exists()
+    assert any("未检测到有效对白（共 0 条字幕），未生成字幕文件" in m for m in logs)
+    job_rec, _, _, _ = store.get_job(jid)
+    assert (
+        job_rec is not None
+        and job_rec["status"] == "done"
+        and job_rec["subtitle_cue_count"] == 0
+        and job_rec["archive_has_source"] is False
+    )
+    archived_log = Path(str(job_rec["generation_dir"])) / f"{vid_silent.stem}.run.log"
+    assert archived_log.is_file()
+    assert "未检测到有效对白（共 0 条字幕），将跳过生成外部字幕文件" in archived_log.read_text(encoding="utf-8")
+    assert pub_mod.verify_generation_dir(Path(str(job_rec["generation_dir"]))) is not None
+
+    # 3b. Source speech exists (`source_cue_count == 1`), but current mode yields 0 exported cues
+    #     (e.g. punctuation-only translation with `strip_punctuation=True`):
+    #     skips empty external SRT while marking `archive_has_source=True`, allowing ja_only reexport & retranslate.
+    vid_stripped = tmp_path / "sample-stripped.mp4"
+    vid_stripped.write_bytes(b"fake-stripped-mp4")
+    stripped_ids, _, _ = store.submit_batch(
+        [NewJobRequest(video_path=vid_stripped, output_dir="", mode="zh", target_lang="简体中文", backend="llamacpp")]
+    )
+    stripped_jid = stripped_ids[0]
+    st_started = store.start_run(stripped_jid)
+    assert st_started is not None
+    pub_stripped = pub_mod.publish_job_outputs(
+        ws,
+        job_id=stripped_jid,
+        run_id=str(st_started["run_id"]),
+        video_path=vid_stripped,
+        target_srt_path=tmp_path / "sample-stripped.srt",
+        mode="zh",
+        target_lang="简体中文",
+        cues=[{"start": 0.5, "end": 1.5, "speaker": "S01", "text": "おはよう"}],
+        translations=["……"],
+        run_log_path=None,
+        strip_punctuation=True,
+    )
+    assert pub_stripped.skipped_empty_export is True
+    assert pub_stripped.cue_count == 0
+    assert pub_stripped.source_cue_count == 1
+    assert not (tmp_path / "sample-stripped.srt").exists()
+    store.finish_run(
+        stripped_jid,
+        str(st_started["run_id"]),
+        status="done",
+        subtitle_cue_count=0,
+        duration_s=1.0,
+        generation_dir=str(pub_stripped.generation_dir),
+    )
+    stripped_rec, _, _, _ = store.get_job(stripped_jid)
+    assert stripped_rec is not None and stripped_rec["archive_has_source"] is True
+    re_ja_dest, re_ja_n = pub_mod.reexport_from_generation(
+        pub_stripped.generation_dir,
+        mode="ja_only",
+        target_srt_path=tmp_path / "sample-stripped.ja.srt",
+    )
+    assert re_ja_n == 1 and re_ja_dest.is_file()
+    store.close()
+
+    # 4. CLI `jobs reexport`, `jobs mux`, and `jobs retranslate` (incl. `--dry-run`) reject 0-source jobs with code 2.
+    assert cli_mod.run_cli(["jobs", "reexport", jid, "--mode", "ja_only", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "sample-silent.ja.srt").exists()
+
+    assert cli_mod.run_cli(["jobs", "mux", jid, "--mode", "ja_only", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+    assert not (tmp_path / "sample-silent.sub.mkv").exists()
+
+    assert cli_mod.run_cli(["jobs", "retranslate", jid, "--dry-run", "--json"], paths=ws) == 2
+    assert json.loads(capsys.readouterr().out)["code"] == "EMPTY_ARCHIVE"
+
+    # 5. Web API rejects reexport/mux/retranslate on 0-source job (400 EMPTY_ARCHIVE),
+    #    allows retranslate on has-source-0-exported job, AND ignores pre-existing sibling `.srt` on play/open-folder.
+    from web import app as app_mod
+
+    seen_play: list[tuple[Path, Path | None]] = []
+    seen_reveal: list[Path] = []
+    monkeypatch.setattr(app_mod, "open_video_with_subtitle", lambda vp, sp: seen_play.append((vp, sp)))
+    monkeypatch.setattr(app_mod, "reveal_in_folder", lambda tp: seen_reveal.append(tp))
+    # Place an unrelated pre-existing `.srt` at the planned output path after 0-cue completion.
+    silent_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\n旧字幕\n", encoding="utf-8")
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    with TestClient(app, base_url="http://127.0.0.1:2233") as client:
+        r_re = client.post(f"/api/jobs/{jid}/reexport", json={"mode": "ja_only", "output_dir": ""})
+        assert r_re.status_code == 400 and r_re.json()["code"] == "EMPTY_ARCHIVE"
+        r_mux = client.post(f"/api/jobs/{jid}/mux", json={"mode": "ja_only", "output_dir": ""})
+        assert r_mux.status_code == 400 and r_mux.json()["code"] == "EMPTY_ARCHIVE"
+        assert app.state.runtime.mux_status()["state"] == "idle"
+        r_rt_empty = client.post(f"/api/jobs/{jid}/retranslate", json={"mode": "zh"})
+        assert r_rt_empty.status_code == 400 and r_rt_empty.json()["code"] == "EMPTY_ARCHIVE"
+
+        r_rt_src = client.post(f"/api/jobs/{stripped_jid}/retranslate", json={"mode": "zh"})
+        assert r_rt_src.status_code == 200 and bool(r_rt_src.json().get("id"))
+
+        assert client.post("/api/open-video", json={"job_id": jid}).status_code == 200
+        assert seen_play == [(vid_silent.resolve(), None)]
+        assert client.post("/api/open-folder", json={"job_id": jid}).status_code == 200
+        assert seen_reveal == [vid_silent.resolve()]
+
+    # 6. Corrupt `source_cue_count` in manifest.json (str / bool) never crashes `peek_generation_archive` or `list_jobs()`.
+    for bad_val in ("corrupt", True, ["bad"]):
+        bad_dir = tmp_path / f"bad_manifest_{type(bad_val).__name__}"
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / "x.bilingual.json").write_text("{}", encoding="utf-8")
+        (bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": pub_mod.GENERATION_MANIFEST_SCHEMA,
+                    "bilingual_filename": "x.bilingual.json",
+                    "has_translation": False,
+                    "source_cue_count": bad_val,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert pub_mod.peek_generation_archive(str(bad_dir)) == (False, False, False, 0, 0)

@@ -31,7 +31,11 @@ from asr.moss_spec import (
 )
 from core.errors import AppError, FatalCudaError, JobCancelledError, format_exit_code
 from core.events import AppEvent, EventBus
-from core.gpu import GpuCoordinator, allow_all_vulkan_discrete_devices
+from core.gpu import (
+    GpuCoordinator,
+    allow_all_vulkan_discrete_devices,
+    build_gpu_inventory,
+)
 from core.hub import (
     DownloadProgressLogger,
     _find_local_gguf,
@@ -65,6 +69,8 @@ GGUF_SHA256_CACHE_SCHEMA = "gguf_sha256_cache_v1"
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 _HASH_CACHE_LOCK = threading.Lock()
+_ASR_DOWNLOAD_LOCK = threading.Condition(threading.Lock())
+_ASR_DOWNLOADING = False
 _BUSY_STATES = ("downloading", "verifying")
 _CHANGE_LABELS = {
     ("model", "mmproj"): "主模型与音频投影",
@@ -690,32 +696,51 @@ def ensure_asr_model_pair(
         p_sha = get_cached_file_sha256(paths, p_path, allow_compute=True, cancel_event=cancel_event)
         return AsrModelPairInfo(repo, model_file, mmproj_file, m_path, p_path, m_sha, p_sha, installed_via="custom", is_custom=True)
 
+    global _ASR_DOWNLOADING
     bundled = get_bundled_asr_spec()
-    with acquire_model_update_lock(paths, timeout_s=0.2):
-        existing_after_lock = inspect_local_asr_pair(paths, snapshot, allow_compute_hash=False)
-        if existing_after_lock is not None:
-            return existing_after_lock
-        m_path, p_path = _download_and_stage_pair(
-            paths,
-            snapshot,
-            bundled,
-            cancel_event=cancel_event,
-            on_status=on_status,
-        )
-        sup = (bundled.model_sha256, bundled.mmproj_sha256)
-        write_active_asr_manifest(
-            paths,
-            repo=bundled.repo,
-            revision=bundled.revision,
-            model_file=bundled.model_file,
-            mmproj_file=bundled.mmproj_file,
-            model_path=m_path,
-            mmproj_path=p_path,
-            model_sha256=bundled.model_sha256,
-            mmproj_sha256=bundled.mmproj_sha256,
-            installed_via="bundled",
-            superseded_bundled_pair=sup,
-        )
+    waited_peer = False
+    with _ASR_DOWNLOAD_LOCK:
+        while _ASR_DOWNLOADING:
+            if not waited_peer and on_status is not None:
+                waited_peer = True
+                on_status("语音识别模型正在下载，等待准备完成...")
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            _ASR_DOWNLOAD_LOCK.wait(timeout=0.25)
+        existing_after_wait = inspect_local_asr_pair(paths, snapshot, allow_compute_hash=True)
+        if existing_after_wait is not None:
+            return existing_after_wait
+        _ASR_DOWNLOADING = True
+    try:
+        with acquire_model_update_lock(paths, timeout_s=0.2):
+            existing_after_lock = inspect_local_asr_pair(paths, snapshot, allow_compute_hash=False)
+            if existing_after_lock is not None:
+                return existing_after_lock
+            m_path, p_path = _download_and_stage_pair(
+                paths,
+                snapshot,
+                bundled,
+                cancel_event=cancel_event,
+                on_status=on_status,
+            )
+            sup = (bundled.model_sha256, bundled.mmproj_sha256)
+            write_active_asr_manifest(
+                paths,
+                repo=bundled.repo,
+                revision=bundled.revision,
+                model_file=bundled.model_file,
+                mmproj_file=bundled.mmproj_file,
+                model_path=m_path,
+                mmproj_path=p_path,
+                model_sha256=bundled.model_sha256,
+                mmproj_sha256=bundled.mmproj_sha256,
+                installed_via="bundled",
+                superseded_bundled_pair=sup,
+            )
+    finally:
+        with _ASR_DOWNLOAD_LOCK:
+            _ASR_DOWNLOADING = False
+            _ASR_DOWNLOAD_LOCK.notify_all()
     return AsrModelPairInfo(
         bundled.repo,
         bundled.model_file,
@@ -853,12 +878,17 @@ class AsrModelUpdateManager:
         self._state = _make_state()
 
     def _default_trial_load(self, runtime_dir: Path, model_path: Path, mmproj_path: Path) -> None:
-        gpu_index, backend, allow_non_amd = _resolve_trial_load_target(self.paths, self.settings.current())
+        snap = self.settings.current()
+        gpu_index, backend, allow_non_amd = _resolve_trial_load_target(self.paths, snap)
+        primary = build_gpu_inventory(snap).primary
         trial_load_asr_model_subprocess(
             runtime_dir,
             model_path,
             mmproj_path,
             gpu_index=gpu_index,
+            gpu_device_name=primary.runtime_name if primary is not None else "",
+            expected_gpu_name=primary.name if (primary is not None and backend == "vulkan") else "",
+            expected_gpu_total_mb=primary.total_mb if (primary is not None and backend == "vulkan") else 0,
             backend=backend,
             allow_non_amd_vulkan=allow_non_amd,
         )
@@ -1256,6 +1286,10 @@ class AsrModelUpdateManager:
 def _resolve_trial_load_target(paths: WorkspacePaths, snap: ConfigSnapshot) -> tuple[int, str, bool]:
     """Resolve the formal ASR target `(gpu_index, backend, allow_non_amd_vulkan)` for trial-loading."""
     spec, probed_gpus = select_runtime_spec(snap, paths, probe_hardware=True)
+    inventory = build_gpu_inventory(snap, gpus=probed_gpus)
+    primary = inventory.primary
+    if primary is not None:
+        return (int(primary.device_index), primary.backend, allow_all_vulkan_discrete_devices(snap))
     backend = spec.backend
     gpu_index = (
         int(probed_gpus[0].index)
@@ -1271,6 +1305,9 @@ def trial_load_asr_model_subprocess(
     mmproj_path: Path,
     *,
     gpu_index: int = 0,
+    gpu_device_name: str = "",
+    expected_gpu_name: str = "",
+    expected_gpu_total_mb: int = 0,
     backend: str = "",
     allow_non_amd_vulkan: bool = False,
     timeout_s: float = 120.0,
@@ -1294,6 +1331,14 @@ def trial_load_asr_model_subprocess(
         "--gpu-index",
         str(max(0, int(gpu_index))),
     ]
+    eff_dev_name = str(gpu_device_name or "").strip()
+    if eff_dev_name:
+        cmd.extend(["--gpu-device-name", eff_dev_name])
+    eff_exp_name = str(expected_gpu_name or "").strip()
+    if eff_exp_name:
+        cmd.extend(["--expected-gpu-name", eff_exp_name])
+    if int(expected_gpu_total_mb or 0) > 0:
+        cmd.extend(["--expected-gpu-vram-mb", str(int(expected_gpu_total_mb))])
     if eff_backend:
         cmd.extend(["--backend", eff_backend])
     if allow_non_amd_vulkan:
@@ -1364,11 +1409,15 @@ def _download_verify_and_activate_pair(
             trial_loader(runtime_dir, m_path, p_path)
         else:
             gpu_idx, eff_backend, allow_non_amd = _resolve_trial_load_target(paths, snap)
+            primary = build_gpu_inventory(snap).primary
             trial_load_asr_model_subprocess(
                 runtime_dir,
                 m_path,
                 p_path,
                 gpu_index=gpu_idx,
+                gpu_device_name=primary.runtime_name if primary is not None else "",
+                expected_gpu_name=primary.name if (primary is not None and eff_backend == "vulkan") else "",
+                expected_gpu_total_mb=primary.total_mb if (primary is not None and eff_backend == "vulkan") else 0,
                 backend=eff_backend,
                 allow_non_amd_vulkan=allow_non_amd,
             )

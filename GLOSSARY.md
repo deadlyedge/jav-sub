@@ -55,6 +55,9 @@ _Avoid_: 空段、空分块
 **降级模式 (Degradation Mode)**:
 由**告警线**与**硬顶**决定的三种行为：`strict`（越告警线即中止）、`warn`（越告警线仅提示，越硬顶才中止）、`off`（不设阈值，只记录**降级区间**）。
 
+**容错档位 (Tolerance Preset)**:
+上游 `ASR_DEGRADED_TOLERANCE` 的三档兼容预设，叠加在**降级模式**与两个阈值之上：`strict` 强制任何未恢复**降级空段**即中止；`relaxed` 把**硬顶**收紧为 `min(360s, 全片 20%)`；`auto`（默认）交由五个 `ASR_DEGRADED_*` 键决定。
+
 ### 模型与翻译
 
 **翻译后端 (Translation Backend)**:

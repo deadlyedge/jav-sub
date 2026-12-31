@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_TRANSLATION_BACKENDS = ("llamacpp", "openai")
 VALID_GPU_BACKENDS = ("auto", "cuda", "vulkan")
+VALID_ASR_DEGRADED_TOLERANCES = ("strict", "auto", "relaxed")
 VALID_PROXY_PROTOCOLS = ("http", "https", "socks5")
 VALID_SUBTITLE_MODES = ("zh", "bilingual", "ja_only")
 VALID_DEGRADATION_MODES = ("warn", "strict", "off")
@@ -129,6 +130,15 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("ASR_DEGRADED_WARN_RATIO", "float", "0.05", minimum=0.0, maximum=1.0),
     SettingSpec("ASR_DEGRADED_HARD_SECONDS", "float", "600.0", minimum=0.0, maximum=86400.0),
     SettingSpec("ASR_DEGRADED_HARD_RATIO", "float", "0.30", minimum=0.0, maximum=1.0),
+    # Upstream v1.1.22 compatibility preset (see degradation.policy_from_snapshot):
+    # `strict` aborts on any unresolved empty range; `relaxed` caps tolerance at min(360s, 20% of film);
+    # `auto` defers to the ASR_DEGRADED_* keys above.
+    SettingSpec(
+        "ASR_DEGRADED_TOLERANCE",
+        "choice",
+        "auto",
+        choices=VALID_ASR_DEGRADED_TOLERANCES,
+    ),
     # Subtitle planning & timing
     SettingSpec("SUBTITLE_MAX_SOURCE_CHARS", "int", "32", minimum=10, maximum=120),
     SettingSpec("SUBTITLE_MAX_DISPLAY_DURATION_S", "float", "7.0", minimum=1.5, maximum=30.0),
@@ -180,6 +190,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("TRANSLATION_CUSTOM_GLOSSARY", "text", "", ui_writable=True),
     # Shared managed llama.cpp runtime & local translation settings
     SettingSpec("GPU_BACKEND", "choice", "auto", choices=VALID_GPU_BACKENDS),
+    SettingSpec("GPU_MAX_WORKERS", "auto_or_int", "auto", minimum=1, maximum=8),
     SettingSpec("GPU_MIN_PHYSICAL_VRAM_MB", "int", "7168", minimum=1024, maximum=131072),
     SettingSpec("LLAMACPP_SERVER_PATH", "text", ""),
     SettingSpec("LLAMACPP_AUTO_DOWNLOAD", "bool", "1"),
@@ -458,6 +469,18 @@ class ConfigSnapshot:
             return "auto"
         return max(0, min(3, int(val)))
 
+    @property
+    def gpu_max_workers(self) -> str | int:
+        val = self.get("GPU_MAX_WORKERS", "auto")
+        if val == "auto":
+            return "auto"
+        return max(1, min(8, int(val)))
+
+    @property
+    def asr_degraded_tolerance(self) -> str:
+        val = str(self.get("ASR_DEGRADED_TOLERANCE", "auto")).strip().lower()
+        return val if val in VALID_ASR_DEGRADED_TOLERANCES else "auto"
+
     def with_overrides(self, **overrides: Any) -> ConfigSnapshot:
         merged_raw = dict(self._raw)
         for key, value in overrides.items():
@@ -549,6 +572,8 @@ def evaluate_settings(raw_values: dict[str, str]) -> tuple[dict[str, Any], tuple
                 val = spec.default
             elif cleaned in spec.choices:
                 val = cleaned
+            elif cleaned.lower() in spec.choices:
+                val = cleaned.lower()
             else:
                 val = spec.default
                 issue_msg = f"取值 {raw!r} 不在允许集合 {spec.choices} 内，已回退默认值 {spec.default!r}"

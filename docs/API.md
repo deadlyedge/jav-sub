@@ -65,7 +65,8 @@
 # --on-exists: overwrite | skip | rename（默认 overwrite）
 .\jav-sub-cli.cmd run sample-a.mp4 --mode bilingual --on-exists skip --json
 
-# 递归扫描目录中全部音视频，预演执行计划后再正式运行（支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 多路音频预取）
+# 递归扫描目录中全部音视频，预演执行计划后再正式运行
+# 支持 --set AUDIO_PREFETCH_CONCURRENCY=2 叠加云盘/NAS 预取；多卡主机默认按统一 FIFO 队列并行执行，可用 --set GPU_MAX_WORKERS=1 限制单卡；异常空段容错默认 warn 先告警不中止，可用 --set ASR_DEGRADED_MODE=strict|off 或 --set ASR_DEGRADED_TOLERANCE=relaxed 调整
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --dry-run --json
 .\jav-sub-cli.cmd run D:\media\batch --recursive --output-dir D:\subs --on-exists skip --json
 
@@ -226,6 +227,12 @@
 | `GET /api/events` | 订阅实时 SSE 事件流（详见下文） |
 | `GET /api/gpu-state` | 查询当前 GPU 占用状态与释放情况 |
 | `GET /api/storage/summary` / `POST /api/storage/clean` | 查看目录占用或按白名单分类执行后台清理 |
+| `GET /api/local-models` | 读取本地翻译模型候选（预设 / 已安装 GGUF / 外部路径）、显存估算与后台预下载状态 |
+| `POST /api/local-models/download` / `POST /api/local-models/download/cancel` | 启动或取消当前本地翻译模型的后台预下载 |
+
+> **配置热重载**：服务运行时外部修改 `config/config.json`（mtime / 大小变化）会自动重新加载并向 SSE 推送 `kind: "log"` 提示日志，无需重启。
+>
+> **本地翻译模型切换**：`POST /api/settings` 额外接受 `ASR_DEGRADED_MODE`（`warn` / `strict` / `off`）与 `LOCAL_TRANSLATION_MODEL_REPO`、`LOCAL_TRANSLATION_MODEL_FILE`、`LOCAL_TRANSLATION_GGUF_PATH`。切换本地模型前会校验磁盘余量（不足返回 `400`）；显存不足只会在响应中返回 `local_model_warning` 警告而不阻止保存；保存成功后自动关闭空闲 `llama-server` 并启动新模型的后台预下载（启动失败见 `local_model_download_error`）。
 
 ### 提交任务请求示例
 
@@ -260,6 +267,8 @@
 | `subtitle_cue_count` | integer \| null | 导出字幕条数 |
 | `archive_available` | boolean | 内部双语归档当前是否可用于读取、重导出或重译 |
 | `archive_has_translation` | boolean | 内部归档是否包含译文 |
+| `archive_has_source` | boolean | 内部归档是否包含可导出的原文/源字幕（用于判断能否重译或重新导出） |
+| `asr_degraded_count` / `asr_degraded_empty_count` | integer | 归档记录的**降级区间** / **降级空段**数量（历史归档无记录时为 `0`） |
 | `error_code` / `error` | string | 失败时的错误码与说明 |
 
 > **关于 `generation_id` 与判重约定**
