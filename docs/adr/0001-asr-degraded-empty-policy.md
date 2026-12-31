@@ -33,3 +33,12 @@
 - `strict`：强制 `strict` 模式且告警线为 `0`，任何未恢复**降级空段**即中止（等价上游 `strict`）；
 - `relaxed`：**硬顶**收紧为 `min(360s, 全片 20%)`（等价上游 `relaxed` 的上限，首次越线仍只告警一次）；
 - `auto`（默认）：完全由五个键决定（即本 ADR 的默认 `warn` 策略，与上游 `auto` 的超限即中止不同）。
+
+## 上游反馈与分工（2026-12-31）
+
+上游作者在 [issue #43](https://github.com/jaykwok/jav-sub/issues/43) 回复中明确了取舍：上游维持单一 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）三档，不拆成多个底层阈值键，也不新增 Web 设置页容错下拉与 `config/config.json` 热重载（并发写入与运行中切换后端/代理的边界问题）；本地翻译模型切换建议先另开 Feature Issue 对齐。**唯一被接受并可提 PR 的是「降级可见性」（任务卡降级徽标 + 未恢复区间时间轴）**：复用既有 `asr_degraded` / `asr_degraded_ranges`，仅在异常任务上展示，零配置、不大改 schema。
+
+因此本 fork 与上游的分工是：
+
+- 上游 PR [#48](https://github.com/jaykwok/jav-sub/pull/48)：只包含降级可见性（归档 manifest 降级计数 + 任务对象计数字段 + 任务卡徽标 / 时间轴 / 复制清单），基于 v1.1.22。
+- 本 fork `main`：继续保留两级 `warn` 策略与五个 `ASR_DEGRADED_*` 键、设置页下拉、配置热重载与本地模型切换，作为自用增强与后续 Feature Issue 的验证基础。

@@ -96,11 +96,13 @@
 
 ## Fork 相对上游的增强
 
-本 fork 已合并上游 v1.1.22（多卡 FIFO 调度、0 字幕导出保护、非语音循环豁免等均已包含）。以下改动尚未被上游吸收，欢迎在 [issue #43](https://github.com/jaykwok/jav-sub/issues/43) 等讨论中反馈：
+本 fork 已合并上游 v1.1.22（多卡 FIFO 调度、0 字幕导出保护、非语音循环豁免等均已包含）。
+
+**2026-12-31 上游取舍（[issue #43](https://github.com/jaykwok/jav-sub/issues/43) 作者回复）**：上游继续保留单一 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）三档，暂不拆成多个 `ASR_DEGRADED_*` 底层阈值键，也不在 Web 设置页新增容错下拉；配置热重载暂不引入；本地翻译模型切换建议先另开 Feature Issue 对齐方案。唯一被接受并欢迎提交 PR 的是**降级可见性**（任务卡降级徽标 + 展开查看未恢复区间时间轴，零配置、不大改 schema），已按 v1.1.22 范围整理为上游 PR [#48](https://github.com/jaykwok/jav-sub/pull/48)。以下条目是本 fork 自用保留的增强，不进入上游 PR：
 
 - **语音识别容错（#43 延伸）**：默认从「超限即中止」改为两级阈值 + **先告警、默认不中止**——告警线 `min(max(60s, 全片 5%), 全片 50%)`、硬顶 `max(600s, 30%)`，对应 `ASR_DEGRADED_MODE`（`warn` 默认 / `strict` / `off`）与 `ASR_DEGRADED_{WARN,HARD}_{SECONDS,RATIO}` 五个键。上游 v1.1.22 的 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）作为兼容预设保留：`strict` 任何未恢复空段即中止；`relaxed` 把硬顶收紧为 `min(360s, 全片 20%)`；`auto`（默认）由五个键决定。决策见 [ADR-0001](docs/adr/0001-asr-degraded-empty-policy.md)。
 - **Web 设置页「语音识别容错」**：`ASR_DEGRADED_MODE` 可在控制台 **翻译设置** 直接切换，无需改 `config.json` 或 CLI `--set`。
-- **降级可见性**：归档 `manifest.json` 记录 `asr_degraded_count` / `asr_degraded_empty_count`，任务卡显示降级徽标，点开可查看并一键复制降级区间清单。
+- **降级可见性**：归档 `manifest.json` 记录 `asr_degraded_count` / `asr_degraded_empty_count`，任务卡显示降级徽标，点开可查看并一键复制降级区间清单（该功能已作为 PR [#48](https://github.com/jaykwok/jav-sub/pull/48) 提交上游）。
 - **配置热重载**：外部修改 `config/config.json` 后自动重载并提示，无需重启应用。
 - **本地翻译模型切换与预下载**：`GET /api/local-models`、`POST /api/local-models/download` 与 `/download/cancel`，设置页可切换预设 / 外部 GGUF 模型（保存前校验磁盘余量、显存不足仅警告、自动关闭空闲 `llama-server`）。
 
