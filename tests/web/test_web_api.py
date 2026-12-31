@@ -1762,3 +1762,42 @@ def test_job_list_and_sse_expose_degraded_counts(tmp_path: Path) -> None:
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_settings_asr_degraded_mode_roundtrip_and_validation(tmp_path: Path) -> None:
+    ws = WorkspacePaths(tmp_path / "degraded_mode_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            # Default mode is warn.
+            r0 = await client.get("/api/settings")
+            assert r0.json()["asr_degraded_mode"] == "warn"
+
+            # Accepts each legal mode, echoes it back, and persists it.
+            for mode in ("strict", "off", "warn"):
+                r_set = await client.post("/api/settings", json={"ASR_DEGRADED_MODE": mode})
+                assert r_set.status_code == 200
+                assert r_set.json()["asr_degraded_mode"] == mode
+                r_get = await client.get("/api/settings")
+                assert r_get.json()["asr_degraded_mode"] == mode
+                assert rt.settings.current().get("ASR_DEGRADED_MODE") == mode
+
+            # Unknown mode is rejected with a readable error.
+            r_bad = await client.post("/api/settings", json={"ASR_DEGRADED_MODE": "bogus"})
+            assert r_bad.status_code == 400
+            assert "语音识别容错" in r_bad.json()["detail"]
+            assert rt.settings.current().get("ASR_DEGRADED_MODE") == "warn"
+
+            # Threshold knobs stay out of the settings API.
+            r_thr = await client.post("/api/settings", json={"ASR_DEGRADED_WARN_SECONDS": "1"})
+            assert r_thr.status_code == 422
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

@@ -93,6 +93,7 @@ class SettingsUpdateBody(BaseModel):
     TRANSLATION_CUSTOM_GLOSSARY: str | None = None
     SUBTITLE_FILTER_VOCALISATIONS: bool | None = None
     SUBTITLE_STRIP_PUNCTUATION: bool | None = None
+    ASR_DEGRADED_MODE: str | None = None
     PROXY_ENABLED: bool | None = None
     PROXY_PROTOCOL: str | None = None
     PROXY_HOST: str | None = None
@@ -255,6 +256,7 @@ def create_app(
             "custom_glossary": snap.glossary,
             "filter_vocalisations": snap.filter_vocalisations,
             "strip_punctuation": snap.strip_punctuation,
+            "asr_degraded_mode": snap.get("ASR_DEGRADED_MODE", "warn"),
             "proxy_enabled": bool(host and port),
             "proxy_protocol": snap.get("PROXY_PROTOCOL", "http"),
             "proxy_host": host,
@@ -311,6 +313,15 @@ def create_app(
             updates["SUBTITLE_FILTER_VOCALISATIONS"] = "1" if body.SUBTITLE_FILTER_VOCALISATIONS else "0"
         if body.SUBTITLE_STRIP_PUNCTUATION is not None:
             updates["SUBTITLE_STRIP_PUNCTUATION"] = "1" if body.SUBTITLE_STRIP_PUNCTUATION else "0"
+        if body.ASR_DEGRADED_MODE is not None:
+            degraded_mode = body.ASR_DEGRADED_MODE.strip().lower()
+            allowed_modes = SPEC_BY_KEY["ASR_DEGRADED_MODE"].choices
+            if degraded_mode not in allowed_modes:
+                raise HTTPException(
+                    400,
+                    f"不支持的语音识别容错模式：{body.ASR_DEGRADED_MODE}（可选：{' / '.join(allowed_modes)}）",
+                )
+            updates["ASR_DEGRADED_MODE"] = degraded_mode
         if body.CN_MIRROR_ENABLED is not None:
             updates["CN_MIRROR_ENABLED"] = "1" if body.CN_MIRROR_ENABLED else "0"
 

@@ -124,7 +124,7 @@ SETTINGS_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("ASR_PARALLEL", "auto_or_int", "auto", minimum=1, maximum=8),
     SettingSpec("ASR_WORKER_MAX_IDLE_S", "float", "300.0", minimum=0.0, maximum=86400.0),
     SettingSpec("ASR_RESULT_CACHE_ENABLED", "bool", "1"),
-    SettingSpec("ASR_DEGRADED_MODE", "choice", "warn", choices=VALID_DEGRADATION_MODES),
+    SettingSpec("ASR_DEGRADED_MODE", "choice", "warn", choices=VALID_DEGRADATION_MODES, ui_writable=True),
     SettingSpec("ASR_DEGRADED_WARN_SECONDS", "float", "60.0", minimum=0.0, maximum=86400.0),
     SettingSpec("ASR_DEGRADED_WARN_RATIO", "float", "0.05", minimum=0.0, maximum=1.0),
     SettingSpec("ASR_DEGRADED_HARD_SECONDS", "float", "600.0", minimum=0.0, maximum=86400.0),

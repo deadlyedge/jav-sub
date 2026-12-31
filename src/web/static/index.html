@@ -194,6 +194,16 @@
               </div>
 
               <label class="field">
+                <span class="field-label">语音识别容错</span>
+                <select id="asr-degraded-mode">
+                  <option value="warn" selected>警告并继续（默认）</option>
+                  <option value="strict">超过告警线即中止</option>
+                  <option value="off">只记录不中止</option>
+                </select>
+                <span class="hint-text">识别遇到长时间无对白（音乐 / 动作戏）产生异常空段时：默认越过告警线只提示并继续、越过硬顶才中止；「严格」在越过告警线时即中止任务。</span>
+              </label>
+
+              <label class="field">
                 <span class="field-label">翻译引擎</span>
                 <select id="translation-backend">
                   <option value="llamacpp" selected>本地模型（Hy-MT3-7B · 自动部署）</option>

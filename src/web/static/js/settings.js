@@ -32,6 +32,21 @@ export function isChineseTargetLang(targetLang) {
   return ['中文', 'chinese', '简体', '繁體', '繁体', 'zh'].some((tok) => norm.includes(tok));
 }
 
+const DEGRADED_MODES = ['warn', 'strict', 'off'];
+
+export function normalizeDegradedMode(value) {
+  const mode = String(value || '').trim().toLowerCase();
+  return DEGRADED_MODES.includes(mode) ? mode : 'warn';
+}
+
+export function buildDegradedSettingsPayload(value) {
+  return { ASR_DEGRADED_MODE: normalizeDegradedMode(value) };
+}
+
+export function loadDegradedMode(data) {
+  return normalizeDegradedMode(data && data.asr_degraded_mode);
+}
+
 export function formatGlossaryForTextarea(raw) {
   const text = String(raw || '').trim();
   if (!text) return '';
@@ -250,6 +265,7 @@ export function initSettingsController() {
   const modeSel = byId('r-mode');
   const filterVocCheckbox = byId('filter-vocalisations');
   const stripPunctCheckbox = byId('strip-punctuation');
+  const degradedModeSel = byId('asr-degraded-mode');
 
   const cnMirrorEnabled = byId('cn-mirror-enabled');
   const proxyEnabled = byId('proxy-enabled');
@@ -387,7 +403,7 @@ export function initSettingsController() {
     { el: glossaryInput, key: 'TRANSLATION_CUSTOM_GLOSSARY', load: (d) => formatGlossaryForTextarea(d.custom_glossary ?? ''), styleField: true },
   ];
 
-  for (const b of [{ el: apiKeyInput }, ...translationBindings]) {
+  for (const b of [{ el: apiKeyInput }, { el: degradedModeSel }, ...translationBindings]) {
     const markDirty = () => {
       dirtyFields.add(b.el.id);
       syncDirtyUi();
@@ -640,6 +656,7 @@ export function initSettingsController() {
     if (apiKeyInput.value.trim()) {
       payload.API_KEY = apiKeyInput.value.trim();
     }
+    Object.assign(payload, buildDegradedSettingsPayload(degradedModeSel ? degradedModeSel.value : ''));
     const { data } = await requestJson('/api/settings', { method: 'POST', body: payload });
     dirtyFields.clear();
     syncDirtyUi();
@@ -666,6 +683,9 @@ export function initSettingsController() {
         b.el.value = b.load(data);
         if (b.afterLoad) b.afterLoad(data);
       }
+    }
+    if (degradedModeSel && !dirtyFields.has(degradedModeSel.id)) {
+      degradedModeSel.value = loadDegradedMode(data);
     }
     apiKeyPreview.textContent = data.has_api_key ? `当前已保存密钥：${data.api_key_preview}` : '尚未保存密钥';
     modelPreview.textContent = data.model ? `当前模型：${data.model}` : '';
