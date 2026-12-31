@@ -47,6 +47,53 @@ export function loadDegradedMode(data) {
   return normalizeDegradedMode(data && data.asr_degraded_mode);
 }
 
+function formatBytesShort(numBytes) {
+  const n = Number(numBytes) || 0;
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+export function formatLocalModelCurrent(current) {
+  if (!current) return '';
+  const label = current.label || current.filename || '';
+  const state = current.installed ? '已安装' : '未安装';
+  const size = Number(current.size_bytes) > 0 ? ` · ${formatBytesShort(current.size_bytes)}` : '';
+  return `当前本地翻译模型：${label}（${state}${size}）`;
+}
+
+export function formatLocalModelCandidate(cand) {
+  if (!cand) return '';
+  const label = cand.label || cand.filename || '';
+  const parts = [cand.installed ? '已安装' : '未安装'];
+  if (Number(cand.size_bytes) > 0) parts.push(formatBytesShort(cand.size_bytes));
+  if (Number(cand.vram_estimate_mb) > 0) {
+    const suffix = cand.vram_estimated ? '（估算）' : '';
+    parts.push(`显存约 ${Math.round(Number(cand.vram_estimate_mb))} MB${suffix}`);
+  }
+  if (cand.fits === false) parts.push('超出可用显存');
+  return `${label} · ${parts.join(' · ')}`;
+}
+
+export async function refreshLocalModels() {
+  const currentEl = byId('local-model-current');
+  const listEl = byId('local-model-candidates');
+  if (!currentEl || !listEl) return;
+  try {
+    const { data } = await requestJson('/api/local-models', { noCoalesce: true });
+    currentEl.textContent = formatLocalModelCurrent(data && data.current);
+    listEl.textContent = '';
+    for (const cand of (data && data.candidates) || []) {
+      const li = document.createElement('li');
+      li.textContent = formatLocalModelCandidate(cand);
+      listEl.appendChild(li);
+    }
+  } catch {
+    // Read-only status hint; ignore transient failures
+  }
+}
+
 export function formatGlossaryForTextarea(raw) {
   const text = String(raw || '').trim();
   if (!text) return '';
@@ -727,6 +774,7 @@ export function initSettingsController() {
       const { data } = await requestJson('/api/settings');
       applyLoadedSettings(data);
       void refreshModelRequirements(true);
+      void refreshLocalModels();
     },
     async flushIfDirty() {
       if (dirtyFields.size > 0) {

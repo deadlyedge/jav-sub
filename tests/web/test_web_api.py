@@ -1822,3 +1822,110 @@ def test_runtime_emits_log_event_on_external_config_change(tmp_path: Path) -> No
         assert any("热重载" in str(m) for m in logs)
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_local_models_api_shape_readiness_labels_and_candidates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from core import hub as hub_mod
+    from core.gpu import GpuDeviceInfo
+    from core.hub import repo_dir_slug
+    from core.settings import SettingsManager
+
+    ws = WorkspacePaths(tmp_path / "local_models_ws")
+    ws.ensure_runtime_dirs()
+    preset_repo = "tencent/Hy-MT3-7B-GGUF"
+    preset_dir = ws.models_dir / repo_dir_slug(preset_repo)
+    preset_dir.mkdir(parents=True, exist_ok=True)
+    q4_path = preset_dir / "Hy-MT3-7B-Q4_K_M.gguf"
+    q4_path.write_bytes(b"Q" * 4096)
+    other_dir = ws.models_dir / "Vendor-Custom-GGUF"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    (other_dir / "custom-model.gguf").write_bytes(b"C" * 2048)
+    hub_snapshot = ws.models_dir / "hub" / "models--Org--Repo" / "snapshots" / ("a" * 40)
+    hub_snapshot.mkdir(parents=True, exist_ok=True)
+    (hub_snapshot / "hub-model.gguf").write_bytes(b"H" * 512)
+    ext_gguf = tmp_path / "external-model.gguf"
+    ext_gguf.write_bytes(b"E" * 1024)
+
+    gpu = GpuDeviceInfo(
+        index=0,
+        name="RTX 4060 Ti",
+        total_mb=8192,
+        free_mb=7800,
+        used_mb=392,
+        backend="cuda",
+        vendor="nvidia",
+    )
+    monkeypatch.setattr(hub_mod, "probe_gpus", lambda _s=None: [gpu])
+
+    # Configure an external GGUF path through the persisted config.
+    SettingsManager(ws).save({"LOCAL_TRANSLATION_GGUF_PATH": str(ext_gguf)})
+
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r = await client.get("/api/local-models")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["defaults"] == {"repo": preset_repo, "filename": "Hy-MT3-7B-Q4_K_M.gguf"}
+            cands = body["candidates"]
+            by_name = {(c["source"], c["filename"]): c for c in cands}
+
+            # Built-in presets: only Q4_K_M and Q8_0 (no IQ2).
+            preset_names = sorted(c["filename"] for c in cands if c["source"] == "preset")
+            assert preset_names == ["Hy-MT3-7B-Q4_K_M.gguf", "Hy-MT3-7B-Q8_0.gguf"]
+            q4 = by_name[("preset", "Hy-MT3-7B-Q4_K_M.gguf")]
+            assert q4["installed"] is True and Path(q4["path"]) == q4_path.resolve()
+            assert q4["size_bytes"] == 4096
+            assert q4["vram_estimated"] is False
+            assert isinstance(q4["vram_estimate_mb"], float) and q4["fits"] is True
+
+            q8 = by_name[("preset", "Hy-MT3-7B-Q8_0.gguf")]
+            assert q8["installed"] is False and q8["path"] == ""
+            assert q8["size_bytes"] == 8725748608
+            assert q8["vram_estimated"] is True
+            assert q8["fits"] is False
+
+            # Other downloaded GGUF + configured external path are listed too.
+            assert by_name[("installed", "custom-model.gguf")]["installed"] is True
+            hub_cand = by_name[("installed", "hub-model.gguf")]
+            assert hub_cand["installed"] is True and hub_cand["repo"] == "Org/Repo"
+            assert by_name[("external", "external-model.gguf")]["installed"] is True
+
+            # Current selection comes from the configured external path.
+            current = body["current"]
+            assert current["source"] == "external"
+            assert current["filename"] == "external-model.gguf"
+            assert current["installed"] is True
+
+            # Readiness label/size follow the configured model instead of a hardcoded Q4.
+            r_req = await client.get("/api/model-requirements?probe_cuda=false")
+            assert r_req.status_code == 200
+            items = {it["id"]: it for it in r_req.json()["items"]}
+            assert "external-model" in items["hymt3_llm"]["label"]
+            assert "4.8" not in items["hymt3_llm"]["size_hint"]
+
+            # Switch to Q8 preset in config (hot reload) -> labels reflect Q8 and its preset size.
+            SettingsManager(ws).save(
+                {
+                    "LOCAL_TRANSLATION_GGUF_PATH": "",
+                    "LOCAL_TRANSLATION_MODEL_FILE": "Hy-MT3-7B-Q8_0.gguf",
+                }
+            )
+            r2 = await client.get("/api/local-models")
+            assert r2.json()["current"]["source"] == "preset"
+            assert r2.json()["current"]["filename"] == "Hy-MT3-7B-Q8_0.gguf"
+            r_req2 = await client.get("/api/model-requirements?probe_cuda=false")
+            items2 = {it["id"]: it for it in r_req2.json()["items"]}
+            assert "Q8_0" in items2["hymt3_llm"]["label"]
+            assert "8.1" in items2["hymt3_llm"]["size_hint"]
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

@@ -445,6 +445,10 @@ def create_app(
             rt().model_readiness, include_cuda_probe=probe_cuda
         )
 
+    @app.get("/api/local-models")
+    async def get_local_models() -> dict[str, Any]:
+        return await asyncio.to_thread(rt().local_models)
+
     # --- Jobs & GPU Routes ---------------------------------------------------
 
     @app.get("/api/jobs")

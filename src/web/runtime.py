@@ -23,6 +23,7 @@ from core.hub import (
     PINNED_LLAMACPP_VERSION,
     check_gguf_ready,
     check_llama_runtime_ready,
+    find_local_gguf_safe,
     select_runtime_spec,
     start_llama_runtime_prefetch,
 )
@@ -38,7 +39,7 @@ from core.mux import (
     run_mkv_mux,
     validate_mux_inputs,
 )
-from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
+from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths, format_byte_size
 from core.settings import ConfigSnapshot, SettingsManager
 from core.storage import (
     build_storage_protection,
@@ -63,6 +64,12 @@ from pipeline.publisher import (
     verify_generation_dir,
 )
 from pipeline.runner import PipelineRunner
+from llm.local_models import (
+    DEFAULT_LOCAL_MODEL_FILE,
+    DEFAULT_LOCAL_MODEL_REPO,
+    collect_local_models,
+    preset_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1377,6 +1384,28 @@ class WebRuntime:
             )
         return (removed, rev)
 
+    def local_models(self) -> dict[str, Any]:
+        snap = self.settings.current()
+        _spec, gpus = select_runtime_spec(snap, self.paths, probe_hardware=True)
+        gpu = gpus[0] if gpus else None
+        return collect_local_models(self.paths, snap, gpu=gpu)
+
+    def _local_llm_readiness_labels(self, snap: ConfigSnapshot) -> tuple[str, str]:
+        explicit = snap.raw("LOCAL_TRANSLATION_GGUF_PATH").strip()
+        repo = str(snap.get("LOCAL_TRANSLATION_MODEL_REPO", DEFAULT_LOCAL_MODEL_REPO))
+        filename = str(snap.get("LOCAL_TRANSLATION_MODEL_FILE", DEFAULT_LOCAL_MODEL_FILE))
+        found, _ok = find_local_gguf_safe(self.paths, repo, filename, explicit)
+        display = Path(explicit).stem if explicit else Path(filename).stem
+        size_bytes = 0
+        if found is not None and found.is_file():
+            size_bytes = found.stat().st_size
+        if size_bytes <= 0 and not explicit:
+            preset = preset_for(repo, filename)
+            if preset is not None:
+                size_bytes = preset.size_bytes
+        hint = f"~{format_byte_size(size_bytes)}" if size_bytes > 0 else "大小未知"
+        return (f"本地翻译模型 ({display})", hint)
+
     def model_readiness(self, *, include_cuda_probe: bool = True) -> dict[str, Any]:
         snap = self.settings.current()
         use_local_llm = snap.translation_backend == "llamacpp"
@@ -1409,11 +1438,12 @@ class WebRuntime:
             },
         ]
         if use_local_llm:
+            llm_label, llm_size_hint = self._local_llm_readiness_labels(snap)
             items.append(
                 {
                     "id": "hymt3_llm",
-                    "label": "本地翻译模型 (Hy-MT3-7B Q4)",
-                    "size_hint": "~4.8 GB",
+                    "label": llm_label,
+                    "size_hint": llm_size_hint,
                     "ready": llm_ready,
                 }
             )

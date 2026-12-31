@@ -11,6 +11,7 @@ assert.ok(source.includes('export function syncSubtitleModeLabels'), 'missing sy
 assert.ok(source.includes('/api/proxy/test'), 'missing proxy test endpoint');
 assert.ok(source.includes('/api/settings'), 'missing settings save endpoint');
 assert.ok(source.includes('CN_MIRROR_ENABLED'), 'missing CN_MIRROR_ENABLED setting binding');
+assert.ok(source.includes('/api/local-models'), 'missing local models endpoint wiring');
 assert.ok(source.includes('asr-degraded-mode'), 'missing ASR degraded mode select wiring');
 assert.ok(source.includes('ASR_DEGRADED_MODE'), 'missing ASR_DEGRADED_MODE payload key');
 assert.ok(!source.includes('ASR_DEGRADED_WARN_SECONDS'), 'threshold knobs must stay out of the UI payload');
@@ -73,6 +74,39 @@ assert.ok(
   assert.equal(mod.loadDegradedMode({ asr_degraded_mode: 'bogus' }), 'warn');
   assert.equal(mod.loadDegradedMode({}), 'warn');
   assert.equal(mod.loadDegradedMode(null), 'warn');
+
+  assert.equal(mod.formatLocalModelCandidate(null), '');
+  assert.equal(mod.formatLocalModelCurrent(null), '');
+  assert.equal(
+    mod.formatLocalModelCandidate({
+      label: 'Hy-MT3-7B Q8_0',
+      installed: false,
+      size_bytes: 8725748608,
+      vram_estimate_mb: 8737.0,
+      vram_estimated: true,
+      fits: false,
+    }),
+    'Hy-MT3-7B Q8_0 · 未安装 · 8.13 GB · 显存约 8737 MB（估算） · 超出可用显存'
+  );
+  assert.equal(
+    mod.formatLocalModelCandidate({
+      label: 'Hy-MT3-7B Q4_K_M',
+      installed: true,
+      size_bytes: 4096,
+      vram_estimate_mb: 5323.2,
+      vram_estimated: false,
+      fits: true,
+    }),
+    'Hy-MT3-7B Q4_K_M · 已安装 · 4 KB · 显存约 5323 MB'
+  );
+  assert.equal(
+    mod.formatLocalModelCurrent({ label: 'Hy-MT3-7B Q4_K_M', installed: true, size_bytes: 4096 }),
+    '当前本地翻译模型：Hy-MT3-7B Q4_K_M（已安装 · 4 KB）'
+  );
+  assert.equal(
+    mod.formatLocalModelCurrent({ label: 'Hy-MT3-7B Q8_0', installed: false, size_bytes: 8725748608 }),
+    '当前本地翻译模型：Hy-MT3-7B Q8_0（未安装 · 8.13 GB）'
+  );
   console.log('ok - settings.js contract verified');
 })().catch((err) => {
   console.error(err);
