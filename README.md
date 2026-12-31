@@ -8,7 +8,7 @@
 
 如果 `jav-sub` 对你有帮助，欢迎点击页面右上角的 **Star** 支持一下！
 
-> **关于本 fork（`deadlyedge/jav-sub`）**：本仓库是上游 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub) 的跟进分支，现阶段目标是**为原作者提供功能更新建议**：定期合并上游 `main`（当前已合并 v1.1.22），在可运行的代码与测试上验证想法，再以 issue 讨论或 PR 的形式回馈上游。安装包下载、发布说明与使用文档仍以上游为准；fork 内尚待上游吸收的增强见 [Fork 相对上游的增强](#fork-相对上游的增强)。
+> **⚠️ 本 fork（`deadlyedge/jav-sub`）已废弃（Deprecated，2026-12-31）**：上游作者响应积极，issue #43 的核心诉求已在 v1.1.22 解决，降级可见性也已作为 PR [#48](https://github.com/jaykwok/jav-sub/pull/48) 提交上游；继续维护独立分叉的收益有限，本仓库**不再同步上游、不再新增功能或修复**。请直接使用上游 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub)（下载、文档、问题反馈与贡献均以上游为准）；后续想法或实践请基于上游 `main` 开短生命周期分支提 PR，详见 [Fork 状态与后续贡献](#fork-状态已废弃)。
 
 ![控制台操作示例：①选择视频或日文 SRT 与字幕输出，②配置翻译，③开始任务，④播放、打开文件夹或重新导出/重译](docs/images/ui-web-console.webp)
 
@@ -94,24 +94,46 @@
 
 ---
 
-## Fork 相对上游的增强
+## Fork 状态（已废弃）
 
-本 fork 已合并上游 v1.1.22（多卡 FIFO 调度、0 字幕导出保护、非语音循环豁免等均已包含）。
+**状态：已废弃（2026-12-31）。** 本仓库不再同步上游、不再新增功能或修复；请直接使用上游 [jaykwok/jav-sub](https://github.com/jaykwok/jav-sub)（下载、文档、issue 与贡献均以上游为准）。
 
-**2026-12-31 上游取舍（[issue #43](https://github.com/jaykwok/jav-sub/issues/43) 作者回复）**：上游继续保留单一 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）三档，暂不拆成多个 `ASR_DEGRADED_*` 底层阈值键，也不在 Web 设置页新增容错下拉；配置热重载暂不引入；本地翻译模型切换建议先另开 Feature Issue 对齐方案。唯一被接受并欢迎提交 PR 的是**降级可见性**（任务卡降级徽标 + 展开查看未恢复区间时间轴，零配置、不大改 schema），已按 v1.1.22 范围整理为上游 PR [#48](https://github.com/jaykwok/jav-sub/pull/48)。以下条目是本 fork 自用保留的增强，不进入上游 PR：
+废弃原因：
 
-- **语音识别容错（#43 延伸）**：默认从「超限即中止」改为两级阈值 + **先告警、默认不中止**——告警线 `min(max(60s, 全片 5%), 全片 50%)`、硬顶 `max(600s, 30%)`，对应 `ASR_DEGRADED_MODE`（`warn` 默认 / `strict` / `off`）与 `ASR_DEGRADED_{WARN,HARD}_{SECONDS,RATIO}` 五个键。上游 v1.1.22 的 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）作为兼容预设保留：`strict` 任何未恢复空段即中止；`relaxed` 把硬顶收紧为 `min(360s, 全片 20%)`；`auto`（默认）由五个键决定。决策见 [ADR-0001](docs/adr/0001-asr-degraded-empty-policy.md)。
-- **Web 设置页「语音识别容错」**：`ASR_DEGRADED_MODE` 可在控制台 **翻译设置** 直接切换，无需改 `config.json` 或 CLI `--set`。
-- **降级可见性**：归档 `manifest.json` 记录 `asr_degraded_count` / `asr_degraded_empty_count`，任务卡显示降级徽标，点开可查看并一键复制降级区间清单（该功能已作为 PR [#48](https://github.com/jaykwok/jav-sub/pull/48) 提交上游）。
-- **配置热重载**：外部修改 `config/config.json` 后自动重载并提示，无需重启应用。
-- **本地翻译模型切换与预下载**：`GET /api/local-models`、`POST /api/local-models/download` 与 `/download/cancel`，设置页可切换预设 / 外部 GGUF 模型（保存前校验磁盘余量、显存不足仅警告、自动关闭空闲 `llama-server`）。
+- 上游作者在 [issue #43](https://github.com/jaykwok/jav-sub/issues/43) 等讨论中响应积极，核心诉求（长时间无对白动作片不再因异常空段失败）已在 v1.1.22 通过 `ASR_DEGRADED_TOLERANCE`（`strict / auto / relaxed`）解决；
+- 作者认可的延伸（任务卡降级徽标 + 未恢复区间时间轴）已按 v1.1.22 范围整理为上游 PR [#48](https://github.com/jaykwok/jav-sub/pull/48)；
+- 其余 fork 自用扩展（见下）上游明确暂不吸收，长期维持一份与上游常差分叉的收益，已低于直接面向上游贡献的成本。
 
-同步上游：
+### 后续有想法或实践时怎么做
+
+不需要长期维护自己的 fork：直接 clone 上游即可运行和验证；需要提 PR 时再临时 fork 一个只用于推分支的仓库。
 
 ```powershell
-git fetch https://github.com/jaykwok/jav-sub.git main
-git merge FETCH_HEAD
+# 只运行 / 验证想法：直接 clone 上游
+git clone https://github.com/jaykwok/jav-sub.git
+cd jav-sub
+uv sync --locked
+uv run --no-sync python -m pytest -q
+
+# 要向上游提 PR：在上游仓库 fork（或 gh repo fork jaykwok/jav-sub），基于上游 main 开短生命周期分支
+git remote add upstream https://github.com/jaykwok/jav-sub.git
+git fetch upstream
+git switch -c feat/your-idea upstream/main
+# 改完并测试通过后推到自己的 fork 分支，再向 jaykwok/jav-sub:main 提 PR
 ```
+
+- 每次提议只开一个针对上游 `main` 的小分支（复杂改动先开 Feature Issue 对齐方案），合并后即可删除，不需要保留长期分叉。
+- 安装与运行也可以直接使用上游发布包或上游源码，无需本 fork。
+
+### 本 fork 曾保留、但上游暂未吸收的增强（仅供历史参考）
+
+以下是本 fork `main`（截至提交 `ba4866a`）里的自用扩展；上游暂不吸收，切回上游后这些能力不存在，需要时请在上游开 Feature Issue 讨论或从本仓库历史中自行摘取：
+
+- **语音识别容错两级策略（#43 延伸）**：`warn` 默认的两级阈值（告警线 `min(max(60s, 全片 5%), 全片 50%)`、硬顶 `max(600s, 30%)`）与 `ASR_DEGRADED_MODE` / `ASR_DEGRADED_{WARN,HARD}_{SECONDS,RATIO}` 五个键；上游 v1.1.22 只保留单一 `ASR_DEGRADED_TOLERANCE` 三档（`strict / auto / relaxed`）。决策见 [ADR-0001](docs/adr/0001-asr-degraded-empty-policy.md)。
+- **Web 设置页「语音识别容错」下拉**：直接切换 `ASR_DEGRADED_MODE`。
+- **降级可见性**：归档 `manifest.json` 记录 `asr_degraded_count` / `asr_degraded_empty_count`、任务卡降级徽标与可复制区间时间轴（已作为 PR [#48](https://github.com/jaykwok/jav-sub/pull/48) 提交上游）。
+- **配置热重载**：外部修改 `config/config.json` 后自动重载并提示。
+- **本地翻译模型切换与预下载**：`GET /api/local-models`、后台预下载/取消、设置页切换预设或外部 GGUF 模型；上游仅支持通过 `LOCAL_TRANSLATION_MODEL_FILE` / `LOCAL_TRANSLATION_GGUF_PATH` / `LOCAL_TRANSLATION_CTX_SIZE` 配置切换，无界面切换与预下载，且保存设置时不做磁盘余量校验。
 
 已知本机环境测试噪声：`uv 0.14` 下 `uv cache clean` 需要 `CACHEDIR.TAG`，会让 2 个存储清理用例在本地失败（CI 固定 `uv 0.13.7`，不阻塞合并）。
 
