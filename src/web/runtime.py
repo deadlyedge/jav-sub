@@ -205,7 +205,7 @@ class WebRuntime:
             )
         return cands
 
-    def _on_settings_external_change(self, snapshot: ConfigSnapshot) -> None:
+    def _on_settings_external_change(self, _snapshot: ConfigSnapshot) -> None:
         file_error = self.settings.file_error
         if file_error:
             self.event_bus.publish(
