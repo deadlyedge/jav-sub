@@ -1822,3 +1822,48 @@ def test_audit_p0_p1_cuda0_prompt_glossary_batch1_and_numbered_stem(
         assert env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
     finally:
         mgr.shutdown()
+
+
+def test_publish_archive_records_degraded_summary_and_peek_reads_it(tmp_path: Path) -> None:
+    from pipeline.publisher import peek_generation_archive, publish_job_outputs
+
+    ws = WorkspacePaths(tmp_path / "deg_summary_ws")
+    ws.ensure_runtime_dirs()
+    video = tmp_path / "film.mp4"
+    video.write_bytes(b"v")
+    metadata = {
+        "asr_degraded_ranges": [
+            {"start": 10.0, "end": 40.0, "reason": "loop_detected", "empty": True},
+            {"start": 60.0, "end": 70.0, "reason": "truncated_at_cap", "empty": False},
+        ]
+    }
+    pub = publish_job_outputs(
+        ws,
+        job_id="job-deg",
+        run_id="run-deg",
+        video_path=video,
+        target_srt_path=tmp_path / "film.srt",
+        mode="zh",
+        target_lang="简体中文",
+        cues=[{"start": 0.5, "end": 2.0, "speaker": "S01", "text": "ありがとう。"}],
+        translations=["谢谢。"],
+        run_log_path=None,
+        metadata=metadata,
+    )
+    manifest_path = pub.generation_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["asr_degraded_count"] == 2
+    assert manifest["asr_degraded_empty_count"] == 1
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 2, 1)
+
+    # Legacy manifest (written before this change) reads as zero counts.
+    manifest.pop("asr_degraded_count")
+    manifest.pop("asr_degraded_empty_count")
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 0, 0)
+
+    # Malformed counter values are tolerated as zero.
+    manifest["asr_degraded_count"] = "3"
+    manifest["asr_degraded_empty_count"] = True
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    assert peek_generation_archive(str(pub.generation_dir)) == (True, True, 0, 0)

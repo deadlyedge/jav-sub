@@ -1661,3 +1661,104 @@ def test_web_api_rejects_outputs_dir_and_guards_settings_and_mux(
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_job_list_and_sse_expose_degraded_counts(tmp_path: Path) -> None:
+    from pipeline.publisher import publish_job_outputs
+
+    ws = WorkspacePaths(tmp_path / "counts_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    video = tmp_path / "sample.mp4"
+    video.write_bytes(b"v")
+
+    async def _scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:2233") as client:
+            r = await client.post("/api/jobs", json={"video_paths": [str(video)], "mode": "zh", "output_dir": ""})
+            jid = r.json()["ids"][0]
+
+            # Queued job defaults to zero counts.
+            j_queued = (await client.get(f"/api/jobs/{jid}")).json()
+            assert j_queued["asr_degraded_count"] == 0
+            assert j_queued["asr_degraded_empty_count"] == 0
+
+            claimed = rt.store.start_run(jid)
+            assert claimed is not None
+            pub = publish_job_outputs(
+                ws,
+                job_id=jid,
+                run_id=str(claimed["run_id"]),
+                video_path=video,
+                target_srt_path=tmp_path / "sample.srt",
+                mode="zh",
+                target_lang="简体中文",
+                cues=[{"start": 0.5, "end": 2.0, "speaker": "", "text": "おはよう。"}],
+                translations=["早安。"],
+                run_log_path=None,
+                metadata={
+                    "asr_degraded_ranges": [
+                        {"start": 5.0, "end": 35.0, "reason": "loop_detected", "empty": True},
+                        {"start": 40.0, "end": 45.0, "reason": "truncated_at_cap", "empty": False},
+                    ]
+                },
+            )
+            rt.store.finish_run(
+                jid,
+                str(claimed["run_id"]),
+                status="done",
+                subtitle_cue_count=1,
+                generation_dir=str(pub.generation_dir),
+            )
+
+            listed = (await client.get("/api/jobs")).json()["jobs"]
+            item = next(j for j in listed if j["id"] == jid)
+            assert item["asr_degraded_count"] == 2
+            assert item["asr_degraded_empty_count"] == 1
+
+            init_chunks: list[bytes] = []
+            got_init = asyncio.Event()
+
+            async def _sse_receive() -> dict[str, Any]:
+                await got_init.wait()
+                return {"type": "http.disconnect"}
+
+            async def _sse_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.body":
+                    chunk = bytes(message.get("body") or b"")
+                    if chunk:
+                        init_chunks.append(chunk)
+                        got_init.set()
+
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/api/events",
+                    "raw_path": b"/api/events",
+                    "query_string": b"",
+                    "headers": [(b"host", b"127.0.0.1:2233")],
+                    "client": ("127.0.0.1", 50000),
+                    "server": ("127.0.0.1", 2233),
+                },
+                _sse_receive,
+                _sse_send,
+            )
+            init_line = next(
+                ln for ln in b"".join(init_chunks).decode("utf-8").splitlines() if ln.startswith("data:")
+            )
+            init_event = json.loads(init_line[5:].strip())
+            assert init_event["kind"] == "init"
+            init_item = next(j for j in init_event["jobs"] if j["id"] == jid)
+            assert init_item["asr_degraded_count"] == 2
+            assert init_item["asr_degraded_empty_count"] == 1
+
+    try:
+        asyncio.run(_scenario())
+    finally:
+        rt.shutdown()

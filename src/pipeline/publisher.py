@@ -63,25 +63,38 @@ def verify_generation_dir(gen_dir: Path) -> dict[str, Any] | None:
     return manifest
 
 
-def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool]:
-    """Fast non-hashing check returning `(archive_available, has_translation)` for UI menus."""
+def _manifest_count(manifest: dict[str, Any], key: str) -> int:
+    """Read a non-negative integer counter from a manifest, tolerating legacy/malformed values as 0."""
+    value = manifest.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def peek_generation_archive(gen_dir_str: str) -> tuple[bool, bool, int, int]:
+    """Fast non-hashing check returning `(archive_available, has_translation, degraded_count, degraded_empty_count)` for UI menus."""
     raw = str(gen_dir_str or "").strip()
     if not raw:
-        return (False, False)
+        return (False, False, 0, 0)
     gen_dir = Path(raw)
     manifest_path = gen_dir / "manifest.json"
     if not manifest_path.is_file():
-        return (False, False)
+        return (False, False, 0, 0)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return (False, False)
+        return (False, False, 0, 0)
     if not isinstance(manifest, dict) or manifest.get("schema") != GENERATION_MANIFEST_SCHEMA:
-        return (False, False)
+        return (False, False, 0, 0)
     bilingual_name = str(manifest.get("bilingual_filename") or "")
     if not _is_safe_archive_member_name(bilingual_name) or not (gen_dir / bilingual_name).is_file():
-        return (False, False)
-    return (True, bool(manifest.get("has_translation")))
+        return (False, False, 0, 0)
+    return (
+        True,
+        bool(manifest.get("has_translation")),
+        _manifest_count(manifest, "asr_degraded_count"),
+        _manifest_count(manifest, "asr_degraded_empty_count"),
+    )
 
 
 def load_verified_bilingual_archive(gen_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -554,9 +567,10 @@ def publish_job_outputs(
     )
     exported_cues = sum(1 for r in records if r.get("exported"))
     degraded_meta = (metadata or {}).get("asr_degraded_ranges")
-    if exported_cues == 0 and isinstance(degraded_meta, list) and any(
-        isinstance(r, dict) and bool(r.get("empty")) for r in degraded_meta
-    ):
+    degraded_entries = [r for r in degraded_meta if isinstance(r, dict)] if isinstance(degraded_meta, list) else []
+    degraded_count = len(degraded_entries)
+    degraded_empty_count = sum(1 for r in degraded_entries if bool(r.get("empty")))
+    if exported_cues == 0 and any(bool(r.get("empty")) for r in degraded_entries):
         raise AppError(
             "ASR_CHUNK_FAILED",
             "语音识别存在未恢复区间，且最终没有可导出的有效字幕，已中止导出以避免覆盖原有字幕。",
@@ -614,6 +628,8 @@ def publish_job_outputs(
             "srt_filename": srt_filename,
             "bilingual_filename": bilingual_filename,
             "cue_count": exported_cues,
+            "asr_degraded_count": degraded_count,
+            "asr_degraded_empty_count": degraded_empty_count,
             "files": file_hashes,
         }
         write_json_atomic(stage_dir / "manifest.json", manifest)
