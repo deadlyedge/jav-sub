@@ -932,16 +932,16 @@ class AsrWorkerManager:
                 )
                 degraded_empty_duration_s += chunk_empty_dur
                 global_degraded_ranges.extend(chunk_degraded_global)
+                span_desc = "、".join(
+                    f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
+                    for r in chunk_empty_ranges
+                )
 
                 degrade_decision = degrade_policy.evaluate(
                     degraded_empty_duration_s,
                     has_new_empty=bool(chunk_empty_ranges),
                 )
                 if degrade_decision.action == ACTION_ABORT:
-                    span_desc = "、".join(
-                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                        for r in chunk_empty_ranges
-                    )
                     limit_label = "告警线" if degrade_decision.mode == MODE_STRICT else "硬顶"
                     knob_hint = (
                         "ASR_DEGRADED_WARN_SECONDS / ASR_DEGRADED_WARN_RATIO"
@@ -956,10 +956,6 @@ class AsrWorkerManager:
                         f"该异常分块未写入缓存；可改用 warn 或调高 {knob_hint} 后重试。",
                     )
                 if degrade_decision.action == ACTION_WARN:
-                    span_desc = "、".join(
-                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                        for r in chunk_empty_ranges
-                    )
                     _emit_warning(
                         f"语音识别在 {span_desc} 持续截断或重复循环且未产出有效字幕，"
                         f"累计异常空段 {degrade_decision.accumulated_empty_s:.1f}s 已超过告警线 "
@@ -1010,10 +1006,6 @@ class AsrWorkerManager:
                         )
 
                 if chunk_empty_ranges:
-                    span_desc = "、".join(
-                        f"{_format_hms(r['start'])}–{_format_hms(r['end'])}"
-                        for r in chunk_empty_ranges
-                    )
                     _emit_warning(
                         f"语音识别存在未恢复区间：{span_desc} 经细分与重试后仍未能正常解码，"
                         f"已跳过该区间并继续处理（未写入缓存，{diag_tail}），其余字幕正常保留，建议检查对应时间段。"
@@ -1337,6 +1329,8 @@ _BISECT_SAMPLE_RATE = 16000
 _BATCH_EMPTY_RECHECK_MAX_CHUNKS = 6
 _LEAF_RETRY_MIN_REPETITION_PENALTY = 1.25
 _LEAF_RETRY_MIN_RECENT_REPEAT_PENALTY = 1.00
+
+
 def _format_hms(seconds: float) -> str:
     total = max(0, int(round(float(seconds))))
     hours, rem = divmod(total, 3600)

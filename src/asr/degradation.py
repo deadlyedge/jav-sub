@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
-from core.settings import VALID_DEGRADATION_MODES
+from core.settings import ConfigSnapshot, VALID_DEGRADATION_MODES
 
 MODE_WARN = "warn"
 MODE_STRICT = "strict"
@@ -63,7 +62,7 @@ class DegradationPolicy:
         return DegradationDecision(ACTION_NONE, 0.0, acc, self.mode)
 
 
-def policy_from_snapshot(snapshot: Any, *, total_duration_s: float) -> DegradationPolicy:
+def policy_from_snapshot(snapshot: ConfigSnapshot, *, total_duration_s: float) -> DegradationPolicy:
     """从**配置快照**构建降级策略（缺失的键回落到 ADR-0001 的默认值）。"""
     return DegradationPolicy(
         mode=str(snapshot.get("ASR_DEGRADED_MODE", MODE_WARN)),
