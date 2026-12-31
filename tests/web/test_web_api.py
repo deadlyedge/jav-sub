@@ -1801,3 +1801,24 @@ def test_settings_asr_degraded_mode_roundtrip_and_validation(tmp_path: Path) -> 
         asyncio.run(_scenario())
     finally:
         rt.shutdown()
+
+
+@pytest.mark.e2e
+def test_runtime_emits_log_event_on_external_config_change(tmp_path: Path) -> None:
+    import os
+
+    ws = WorkspacePaths(tmp_path / "hot_reload_rt_ws")
+    ws.ensure_runtime_dirs()
+    app = create_app(paths=ws, start_background_probes=False, start_worker=False)
+    rt = app.state.runtime
+    try:
+        assert rt.settings.current().get("TARGET_LANG") == "简体中文"
+        cfg = ws.config_file
+        cfg.write_text(json.dumps({"TARGET_LANG": "English"}), encoding="utf-8")
+        st = cfg.stat()
+        os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        assert rt.settings.current().get("TARGET_LANG") == "English"
+        logs = [item["message"] for item in rt.event_bus.recent_logs()]
+        assert any("热重载" in str(m) for m in logs)
+    finally:
+        rt.shutdown()

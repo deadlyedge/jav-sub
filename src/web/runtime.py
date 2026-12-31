@@ -39,7 +39,7 @@ from core.mux import (
     validate_mux_inputs,
 )
 from core.paths import WorkspaceInstanceLock, WorkspacePaths, default_paths
-from core.settings import SettingsManager
+from core.settings import ConfigSnapshot, SettingsManager
 from core.storage import (
     build_storage_protection,
     clean_storage,
@@ -84,6 +84,7 @@ class WebRuntime:
         self.settings = settings or SettingsManager(self.paths)
         self.instance_lock = instance_lock
         self.event_bus = EventBus()
+        self.settings.set_external_change_listener(self._on_settings_external_change)
         self.gpu = GpuCoordinator(
             on_change=lambda snap: self.event_bus.publish(
                 AppEvent(kind="gpu", extra={"gpu": snap})
@@ -203,6 +204,25 @@ class WebRuntime:
                 )
             )
         return cands
+
+    def _on_settings_external_change(self, snapshot: ConfigSnapshot) -> None:
+        file_error = self.settings.file_error
+        if file_error:
+            self.event_bus.publish(
+                AppEvent(
+                    kind="log",
+                    message=f"检测到 config/config.json 被外部修改，但重新加载失败：{file_error}",
+                    level="warn",
+                )
+            )
+            return
+        self.event_bus.publish(
+            AppEvent(
+                kind="log",
+                message="检测到 config/config.json 被外部修改，已热重载配置。",
+                level="info",
+            )
+        )
 
     def save_settings_guarded(self, updates: dict[str, Any]) -> Any:
         """Persist settings while serializing against active storage cleanup / workspace maintenance."""

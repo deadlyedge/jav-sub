@@ -465,3 +465,59 @@ def test_asr_degradation_settings_defaults_and_invalid_mode_falls_back(tmp_path:
     bad = SettingsManager(ws).save({"ASR_DEGRADED_MODE": "bogus"})
     assert bad.get("ASR_DEGRADED_MODE") == "warn"
     assert [i.key for i in bad.issues] == ["ASR_DEGRADED_MODE"]
+
+
+def test_settings_hot_reload_detects_external_changes_and_reapplies_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    ws = WorkspacePaths(tmp_path / "hot_reload_ws")
+    ws.ensure_runtime_dirs()
+    mgr = SettingsManager(ws)
+    assert mgr.current().get("TARGET_LANG") == "简体中文"
+
+    changes: list = []
+    mgr.set_external_change_listener(changes.append)
+
+    # Own save path updates the snapshot without reporting an external change.
+    mgr.save({"TARGET_LANG": "English"})
+    assert mgr.current().get("TARGET_LANG") == "English"
+    assert changes == []
+
+    # A snapshot captured before an external change stays frozen for running jobs.
+    held = mgr.current()
+
+    # External same-size replacement (forced newer mtime to dodge coarse FS timestamp granularity).
+    cfg = ws.config_file
+    text = cfg.read_text(encoding="utf-8")
+    assert "English" in text
+    cfg.write_text(text.replace("English", "Deutsch"), encoding="utf-8")
+    st = cfg.stat()
+    os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    assert mgr.current().get("TARGET_LANG") == "Deutsch"
+    assert len(changes) == 1 and changes[0].get("TARGET_LANG") == "Deutsch"
+    assert held.get("TARGET_LANG") == "English"
+    # Reading again without another change does not re-notify.
+    assert mgr.current().get("TARGET_LANG") == "Deutsch"
+    assert len(changes) == 1
+
+    # External change re-applies process environment (HF endpoint + proxy).
+    cfg.write_text(
+        json.dumps(
+            {
+                "HF_ENDPOINT": "https://hf.example.org",
+                "PROXY_PROTOCOL": "http",
+                "PROXY_HOST": "127.0.0.1",
+                "PROXY_PORT": "7890",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = cfg.stat()
+    os.utime(cfg, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    snap = mgr.current()
+    assert snap.hf_endpoint == "https://hf.example.org"
+    assert os.environ.get("HF_ENDPOINT") == "https://hf.example.org"
+    assert os.environ.get("HTTP_PROXY") == "http://127.0.0.1:7890"
+    assert len(changes) == 2

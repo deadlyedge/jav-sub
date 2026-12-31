@@ -10,7 +10,7 @@ import os
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from core.paths import WorkspacePaths, default_paths, write_json_atomic
@@ -591,6 +591,8 @@ class SettingsManager:
             key for key in SPEC_BY_KEY if key in os.environ
         }
         self._file_error: str = ""
+        self._file_signature: tuple[int, int] | None = None
+        self._external_change_listener: Callable[[ConfigSnapshot], None] | None = None
         self._snapshot: ConfigSnapshot = self.reload()
 
     @property
@@ -598,34 +600,64 @@ class SettingsManager:
         with self._lock:
             return self._file_error
 
-    def current(self) -> ConfigSnapshot:
+    def set_external_change_listener(
+        self, listener: Callable[[ConfigSnapshot], None] | None
+    ) -> None:
+        """Register a callback invoked when `current()` detects an external config file change."""
         with self._lock:
-            return self._snapshot
+            self._external_change_listener = listener
+
+    def _config_file_signature(self) -> tuple[int, int] | None:
+        try:
+            st = self.paths.config_file.stat()
+        except OSError:
+            return None
+        return (int(st.st_mtime_ns), int(st.st_size))
+
+    def current(self) -> ConfigSnapshot:
+        listener: Callable[[ConfigSnapshot], None] | None = None
+        with self._lock:
+            if self._config_file_signature() != self._file_signature:
+                # Hot reload is read-only: never rewrite the file just because someone is reading settings.
+                snap = self._reload_locked(prune_obsolete=False)
+                listener = self._external_change_listener
+            else:
+                snap = self._snapshot
+        if listener is not None:
+            try:
+                listener(snap)
+            except Exception:
+                logger.warning("External settings change listener failed", exc_info=True)
+        return snap
 
     def reload(self) -> ConfigSnapshot:
         with self._lock:
-            file_values, err = self._read_config_file()
-            if not err and file_values:
-                cleaned = {k: v for k, v in file_values.items() if k in SPEC_BY_KEY}
-                if len(cleaned) != len(file_values):
-                    try:
-                        write_json_atomic(self.paths.config_file, cleaned)
-                    except OSError as exc:
-                        logger.warning("Failed to prune obsolete keys from config.json: %s", exc)
-                    file_values = cleaned
-            self._file_error = err
+            return self._reload_locked()
 
-            merged = dict(DEFAULT_SETTINGS)
-            merged.update(file_values)
-            for key in self._process_env_keys:
-                if key in os.environ:
-                    merged[key] = os.environ[key]
+    def _reload_locked(self, *, prune_obsolete: bool = True) -> ConfigSnapshot:
+        file_values, err = self._read_config_file()
+        if prune_obsolete and not err and file_values:
+            cleaned = {k: v for k, v in file_values.items() if k in SPEC_BY_KEY}
+            if len(cleaned) != len(file_values):
+                try:
+                    write_json_atomic(self.paths.config_file, cleaned)
+                except OSError as exc:
+                    logger.warning("Failed to prune obsolete keys from config.json: %s", exc)
+                file_values = cleaned
+        self._file_error = err
 
-            resolved, issues = evaluate_settings(merged)
-            snap = ConfigSnapshot(merged, resolved, issues)
-            self._snapshot = snap
-            self._apply_process_environment(snap)
-            return snap
+        merged = dict(DEFAULT_SETTINGS)
+        merged.update(file_values)
+        for key in self._process_env_keys:
+            if key in os.environ:
+                merged[key] = os.environ[key]
+
+        resolved, issues = evaluate_settings(merged)
+        snap = ConfigSnapshot(merged, resolved, issues)
+        self._snapshot = snap
+        self._apply_process_environment(snap)
+        self._file_signature = self._config_file_signature()
+        return snap
 
     def save(self, updates: dict[str, Any]) -> ConfigSnapshot:
         with self._lock:
